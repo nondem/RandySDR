@@ -1,5 +1,5 @@
 # Copilot Instructions
-
+- Write findings directly to the target file in concise sections; do not repeat full file contents in chat replies.
 See `ARCHITECTURE.md` and `AGENTS.md` in the project root for the file map, threading rules and conventions.
 Build: `dotnet build RandySDR/RandySDR.csproj` from the repo root. Streaming goes through `ReceiverPipeline`; never do DSP on the USB read thread. Form1 is split into `UI/Form1.*.cs` partials (Device, Tuning, Gain, Audio, Spectrum, Scanner, SquelchLink, Layout, Diagnostics). Public properties on custom controls need `[DesignerSerializationVisibility(Hidden)]` (WFO1000). Files use CRLF.
 

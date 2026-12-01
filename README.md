@@ -7,7 +7,7 @@ An RTL-SDR receiver for SDR Blog V4 hardware with scanning, spectrum analysis, A
 
 ## Quick start
 - Clone and then run `.\RunApp.ps1` to build and launch.
-- Open the RTL‑SDR device, set a frequency and choose Wide FM. Press **Start**. You should hear FM broadcast or an airband station depending on your antenna.
+- Open the RTL‑SDR device, set an FM broadcast frequency and choose Wide FM. Press **Start**, then **Unmute** and raise the volume gradually (startup volume is 1%).
 
 ## Key features
 **Scanning with squelch lock**  
@@ -53,11 +53,14 @@ Screening is heuristic: speech-like audio, digital signals, or transmissions tha
 - **Robot Settings** dialog (toolbar button) configures Ollama, Whisper, recording, retention, early skip, and triage thresholds.
 
 ## Troubleshooting
+- If audio is silent even when unmuted with squelch off, stop and restart reception. Each start restores the application's WinMM output channel gain to unity; mute and volume remain controlled in software. This repairs inherited zero channel levels that can silence output even when Windows' session volume reads 100%. Windows master volume and session mute are not changed.
 - If signals are weak or lost in the noise floor, ensure "Manual tuner gain" is on and set to a high value; baseband AGC should be enabled (`rtlsdr_set_agc_mode`).  
 - If audio clips or glitches after a few seconds, retune once (set a new frequency and press Enter) to flush internal queues.
 - For airband garble on wideband AM stations, switch demod mode to AM or use Wide FM with de‑emphasis enabled. Ensure the antenna is positioned correctly and the station's channel width matches your scan method.
 - If Ollama classification fails: verify `ollama serve` is running, check the URL in Robot Settings, ensure the model is pulled (`ollama pull qwen3.5:35b-a3b-q4_K_M`), and review the clip status for timeout or connection errors.
 - If Whisper downloads fail: check internet connectivity, disk space in `%AppData%\RandySDR\`, and try manually downloading the model file.
+
+Audio regression checks (Windows with an available audio output): `dotnet run --project Tests\AudioChecks\AudioChecks.csproj`. These reproduce inherited zero channel gain and verify startup/restart recovery without bypassing software mute or volume.
 
 ## Tech stack
 - Runtime: .NET 10 (net10.0-windows)

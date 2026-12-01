@@ -24,7 +24,7 @@ UI timer (50 ms) --> ReceiverPipeline.LastIqData --> SpectrumAnalyzer (FFT) --> 
 | | `Filters.cs` | Biquad, FIR/low/high/band-pass, de-emphasis, DC blocker, AGC. |
 | | `SpectrumAnalyzer.cs` | FFT -> dB bins with averaging. |
 | | `FrequencyDiagnostics.cs` | Offset / signal diagnostics from I/Q. |
-| `Audio/` | `AudioPlayer.cs` | `WaveOutEvent` + `BufferedWaveProvider`, test tone. |
+| `Audio/` | `AudioPlayer.cs` | `WaveOutEvent` + `BufferedWaveProvider`, test tone. Initializes WinMM channel gain to unity on each start; mute and volume are applied to PCM, not output-device gain. |
 | `UI/` | `Form1.cs` | Fields, constructor, control init, enable/disable state, shutdown. |
 | | `Form1.Device.cs` | Open / Close / Start / Stop handlers. |
 | | `Form1.Tuning.cs` | Frequency, sample rate, PPM, tuner BW, offset tuning, scan, direct sampling. |
@@ -59,6 +59,7 @@ UI timer (50 ms) --> ReceiverPipeline.LastIqData --> SpectrumAnalyzer (FFT) --> 
 | | `HopMeasurement.cs` | Per-channel FFT power measurements, noise floor tracking (25th percentile). |
 | | `CbChannels.cs` | CB radio channel definitions and presets. |
 | `Tests/` | `RobotChecks/` | Synthetic audio tests for VAD classification logic. |
+| | `AudioChecks/` | Windows output-channel gain recovery and software mute/volume regression checks (requires an audio output). |
 | | `PanelLayoutChecks/`, `PanelResizeChecks/` | WinForms interaction and layout validation tests. |
 | | `ScanPresetChecks/` | Scanner preset validation tests. |
 

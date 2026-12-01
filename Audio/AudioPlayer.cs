@@ -36,6 +36,8 @@ namespace RandySDR
             };
 
             _waveOut.Init(_waveProvider);
+            // Windows can retain zero WinMM channel gain; mute and volume are applied to PCM here.
+            _waveOut.Volume = 1f;
             _waveOut.Play();
             
             System.Diagnostics.Debug.WriteLine($"Audio output started: {_sampleRate}Hz, Latency=80ms, Buffers=4");
@@ -137,7 +139,10 @@ namespace RandySDR
                         return;
 
                     _muted = value;
-                    _waveProvider?.ClearBuffer();
+                    if (value)
+                        _waveProvider?.ClearBuffer();
+                    else
+                        _waveOut?.Play(); // Resume playback on unmute
                 }
             }
         }
