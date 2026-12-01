@@ -47,10 +47,13 @@ Screening is heuristic: speech-like audio, digital signals, or transmissions tha
 **Ollama classification**: Start `ollama serve` before enabling classification. Default model is `qwen3.5:35b-a3b-q4_K_M` at `http://localhost:11434`. Configure URL, model name, timeout, and other parameters in **Robot Settings**. The classifier uses JSON-schema constrained responses for reliable parsing.
 
 ## UI layout notes
-- The left panel holds Device, Tuning, Demod Mode, Audio & Signal, Gain & Input and Spectrum controls. Cards group each area with bold headers.
-- The right panel is the Scanner/Monitor: presets, start frequency and scan method, plus a small graph and log for detections.
+- Cards can be moved, resized, collapsed, or hidden using the dashboard toolbar. **Default** and **Compact** provide built-in arrangements; **Save Layout** preserves your arrangement as **Custom 1**.
+- Settings use compact, content-sized rows. Scan range fields stay together, related options wrap together on narrower cards, and audio sliders and buttons retain their normal height when a card grows. Spectrum plots and lists use the remaining space.
+- Narrow or short cards scroll as needed without retaining the old oversized content width. Existing saved card positions and sizes are preserved; choose **Reset to Default** to start a fresh arrangement.
 - Frequency digits use Consolas on a dark background. The status bar shows connection state and retune progress during scans.
 - **Robot Settings** dialog (toolbar button) configures Ollama, Whisper, recording, retention, early skip, and triage thresholds.
+
+Layout regression checks: `dotnet run --project Tests\PanelResizeChecks\PanelResizeChecks.csproj -- --dashboard-only`. These check compact control placement, wrapping and scrolling, plus dashboard resizing and saved layouts.
 
 ## Troubleshooting
 - If audio is silent even when unmuted with squelch off, stop and restart reception. Each start restores the application's WinMM output channel gain to unity; mute and volume remain controlled in software. This repairs inherited zero channel levels that can silence output even when Windows' session volume reads 100%. Windows master volume and session mute are not changed.

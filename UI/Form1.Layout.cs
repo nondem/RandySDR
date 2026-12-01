@@ -57,80 +57,78 @@ namespace RandySDR
 
         private void BuildRadioCards()
         {
-            foreach (var card in new[] { groupBox2, groupBox4 })
-            {
-                int firstTop = card.Controls.Cast<Control>().Min(c => c.Top);
-                int shift = Math.Max(0, card.HeaderHeight + 2 - firstTop);
-                foreach (Control control in card.Controls) control.Top += shift;
-            }
-
-            var device = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 1 };
-            device.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            cmbDevices.Width = 230;
+            var device = CompactRow(cmbDevices);
             groupBox1.Controls.Clear();
             groupBox1.Padding = new Padding(10, 4, 10, 6);
-            device.Controls.Add(cmbDevices, 0, 0);
-            cmbDevices.Dock = DockStyle.Fill;
             var buttons = new[] { btnOpen, btnClose, btnStart, btnStop };
             for (int i = 0; i < buttons.Length; i++)
             {
-                device.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                 buttons[i].AutoSize = true;
-                device.Controls.Add(buttons[i], i + 1, 0);
+                buttons[i].AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                device.Controls.Add(buttons[i]);
             }
             groupBox1.Controls.Add(device);
 
             groupBox2.Controls.Remove(label1);
+            groupBox2.Padding = new Padding(10, 4, 10, 8);
             numFrequency.BackColor = groupBox2.BackColor;
             groupBox2.BackColorChanged += (_, _) => numFrequency.BackColor = groupBox2.BackColor;
-            numFrequency.Location = new Point(12, groupBox2.HeaderHeight + 4);
+            numFrequency.Location = new Point(4, 4);
+            numFrequency.Margin = Padding.Empty;
             numFrequency.Width = Math.Max(numFrequency.MinimumSize.Width,
                 numFrequency.Controls.Cast<Control>().Max(control => control.Right) + 4);
             numFrequency.Height = Math.Max(numFrequency.MinimumSize.Height,
                 numFrequency.Controls.Cast<Control>().Max(control => control.Bottom) + 4);
-            groupBox2.Height = numFrequency.Bottom + 10;
+            groupBox2.Height = groupBox2.HeaderHeight + numFrequency.Bottom + groupBox2.Padding.Vertical;
 
-            var gain = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
-            gain.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
-            gain.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
-            gain.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
-            var tuner = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3 };
+            var tuner = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
             tuner.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             tuner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             tuner.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            tuner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            trackTunerGain.MinimumSize = new Size(140, 32);
+            trackTunerGain.AutoSize = false;
+            trackTunerGain.Height = 32;
             trackTunerGain.Dock = DockStyle.Fill;
             tuner.Controls.Add(chkTunerAGC, 0, 0);
             tuner.Controls.Add(trackTunerGain, 1, 0);
             tuner.Controls.Add(lblTunerGain, 2, 0);
             
-            var input = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5 };
-            for (int i = 0; i < 4; i++) input.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            var input = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+            input.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             input.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            input.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            trackRxBandwidth.MinimumSize = new Size(140, 32);
+            trackRxBandwidth.AutoSize = false;
+            trackRxBandwidth.Height = 32;
             trackRxBandwidth.Dock = DockStyle.Fill;
-            input.Controls.Add(chkRtlAGC, 0, 0);
-            input.Controls.Add(chkOffsetTuning, 1, 0);
-            input.Controls.Add(lblClip, 2, 0);
-            input.Controls.Add(lblRxBandwidth, 3, 0);
-            input.Controls.Add(trackRxBandwidth, 4, 0);
-            
-            var sampling = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            sampling.Controls.AddRange(new Control[] { rdoQuadrature, rdoDirectSamplingI, rdoDirectSamplingQ });
+            input.Controls.Add(lblRxBandwidth, 0, 0);
+            input.Controls.Add(trackRxBandwidth, 1, 0);
+            var sampling = CompactRow(rdoQuadrature, rdoDirectSamplingI, rdoDirectSamplingQ);
+            var gain = Stack(tuner, CompactRow(chkRtlAGC, chkOffsetTuning, lblClip), input, sampling);
             
             // Clear and rebuild the panel
             groupBox3.Controls.Clear();
             groupBox3.Padding = new Padding(10, 4, 10, 6);
-            gain.Controls.Add(tuner, 0, 0);
-            gain.Controls.Add(input, 0, 1);
-            gain.Controls.Add(sampling, 0, 2);
             groupBox3.Controls.Add(gain);
-            groupBox3.Height = groupBox3.HeaderHeight + 170;
+            groupBox3.Height = gain.GetPreferredSize(new Size(500, 0)).Height + groupBox3.HeaderHeight + groupBox3.Padding.Vertical;
+
+            var modes = CompactRow(rdoDemodAm, rdoDemodWideFm, rdoDemodNarrowFm,
+                rdoDemodUsb, rdoDemodLsb, rdoDemodRaw, rdoDemodCw);
+            groupBox4.Controls.Clear();
+            groupBox4.Padding = new Padding(10, 4, 10, 6);
+            var demodulation = Stack(modes, CompactRow(chkDeEmphasis, lblFreqOffset));
+            groupBox4.Controls.Add(demodulation);
+            groupBox4.Height = demodulation.GetPreferredSize(new Size(500, 0)).Height
+                + groupBox4.HeaderHeight + groupBox4.Padding.Vertical;
 
             BuildAudioPanel();
-            groupBoxAudio.Height = Math.Max(groupBoxAudio.Height, groupBoxAudio.HeaderHeight + 140);
             BuildSpectrumCard();
 
-            AddWorkspaceCard(groupBox1, "device", Math.Max(groupBox1.Height, groupBox1.HeaderHeight + 50));
+            AddWorkspaceCard(groupBox1, "device", device.GetPreferredSize(new Size(500, 0)).Height + groupBox1.HeaderHeight + groupBox1.Padding.Vertical);
             AddWorkspaceCard(groupBox2, "tuning", groupBox2.Height);
-            AddWorkspaceCard(groupBox4, "demodulation", Math.Max(groupBox4.Height, groupBox4.Controls.Cast<Control>().Max(c => c.Bottom) + 10));
+            AddWorkspaceCard(groupBox4, "demodulation", groupBox4.Height);
             AddWorkspaceCard(groupBoxAudio, "audio", groupBoxAudio.Height);
             AddWorkspaceCard(groupBox3, "gain", groupBox3.Height);
             AddWorkspaceCard(groupBox6, "spectrum", Math.Max(groupBox6.Height, 350));
@@ -163,19 +161,12 @@ namespace RandySDR
         private void AddAdvancedCard()
         {
             var card = new CardGroupBox { Text = "Advanced Tuning", Padding = new Padding(10, 4, 10, 6) };
-            var rows = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
-            for (int i = 0; i < 3; i++) rows.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
-            var rate = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            rate.Controls.AddRange(new Control[] { label2, numSampleRate, labelBandwidth, numTunerBandwidth });
-            var ppm = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            ppm.Controls.AddRange(new Control[] { label3, numPpm, btnPpm0, btnPpmMinus50, btnPpmPlus50, btnPpmHelp });
-            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            actions.Controls.AddRange(new Control[] { btnDiagnostics, btnScan, chkSwapIQ, chkInvertDemod });
-            rows.Controls.Add(rate, 0, 0);
-            rows.Controls.Add(ppm, 0, 1);
-            rows.Controls.Add(actions, 0, 2);
+            var rate = FieldRow((label2, numSampleRate), (labelBandwidth, numTunerBandwidth));
+            var ppm = CompactRow(label3, numPpm, btnPpm0, btnPpmMinus50, btnPpmPlus50, btnPpmHelp);
+            var actions = CompactRow(btnDiagnostics, btnScan, chkSwapIQ, chkInvertDemod);
+            var rows = Stack(rate, ppm, actions);
             card.Controls.Add(rows);
-            AddWorkspaceCard(card, "advanced-tuning", card.HeaderHeight + 170);
+            AddWorkspaceCard(card, "advanced-tuning", rows.GetPreferredSize(new Size(500, 0)).Height + card.HeaderHeight + card.Padding.Vertical);
             _wideCards.Add(card);
             HookCardCollapse(card);
         }
@@ -189,18 +180,12 @@ namespace RandySDR
             content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             var options = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
             options.Controls.AddRange(new Control[] { chkSpectrumEnabled, chkSpecAuto });
-            var sliders = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, AutoSize = true };
-            for (int i = 0; i < 3; i++)
+            foreach (var slider in new[] { trackSpecZoom, trackSpecRange, trackSpecRef })
             {
-                sliders.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-                sliders.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3));
+                slider.AutoSize = false;
+                slider.Size = new Size(140, 32);
             }
-            Control[] controls = { lblSpecZoom, trackSpecZoom, lblSpecRange, trackSpecRange, lblSpecRef, trackSpecRef };
-            for (int i = 0; i < controls.Length; i++)
-            {
-                if (controls[i] is TrackBar) controls[i].Dock = DockStyle.Fill;
-                sliders.Controls.Add(controls[i], i, 0);
-            }
+            var sliders = FieldRow((lblSpecZoom, trackSpecZoom), (lblSpecRange, trackSpecRange), (lblSpecRef, trackSpecRef));
             groupBox6.Controls.Clear();
             groupBox6.Padding = new Padding(10, 4, 10, 8);
             picSpectrum.Dock = DockStyle.Fill;
@@ -243,8 +228,7 @@ namespace RandySDR
 
         private (int Available, int Columns, int WideWidth) WorkspaceMetrics()
         {
-            int minimum = Math.Max(450, groupBox4.Controls.Cast<Control>()
-                .Where(control => control is not CardResizeGrip).Max(control => control.Right) + 16);
+            int minimum = 450;
             int wideWidth = Math.Max(numFrequency.Width + 32, 620);
             int available = Math.Max(wideWidth + 8, _workspaceScroll.ClientSize.Width - _workspaceScroll.Padding.Horizontal
                 - SystemInformation.VerticalScrollBarWidth);

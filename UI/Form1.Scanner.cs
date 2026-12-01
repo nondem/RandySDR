@@ -47,13 +47,14 @@ namespace RandySDR
         private void BuildScannerPanel()
         {
             _cmbPreset = NewCombo(ScanPresets.Select(p => p.Name).ToArray());
+            _cmbPreset.Width = 300;
             new ToolTip().SetToolTip(_cmbPreset, "Law Enforcement VHF excludes NOAA weather frequencies (162.400-162.550 MHz) and a 50 kHz guard on each side.");
             BuildSquelchLinkControls();
             _numStart = NewNumeric(3, 0.5m, 1766m, 0.1m);
             _numStop = NewNumeric(3, 0.5m, 1766m, 0.1m);
             _numStep = NewNumeric(2, 1m, 5000m, 5m);
             new ToolTip().SetToolTip(_numStep, "CB uses five labeled 45-channel banks including Alpha channels; other presets use a regular frequency grid.");
-            _cmbMethod = NewCombo(new[] { "Wideband FFT (fast)", "Tune each channel (slow)" });
+            _cmbMethod = NewCombo(new[] { "Wideband FFT (fast)", "Tune each channel (slow)" }, 220);
             _cmbHold = NewCombo(new[] { "Stay until signal drops", "Stay until I press Resume", "Stay for fixed time" }, 200);
             _lblThreshold = new Label { AutoSize = true, Margin = new Padding(0, 2, 0, 2) };
             _chkAutoThreshold = new CheckBox { Text = "Auto-detect threshold", AutoSize = true, Margin = new Padding(0, 0, 8, 0) };
@@ -120,50 +121,11 @@ namespace RandySDR
                 FieldRow(("Start (MHz)", _numStart), ("Stop (MHz)", _numStop), ("Step (kHz)", _numStep))));
             _cardDetect = AddScanCard("Detection", Stack(
                 OptionRow(_chkAutoThreshold, "Auto trim (dB)", _numAutoTrim),
-                FieldRow((_lblThreshold, _trackThreshold)),
+                Stack(_lblThreshold, _trackThreshold),
                 OptionRow(_chkLinkSquelch, "Squelch offset (dB)", _numSquelchOffset),
                 _lblSquelchLinkStatus));
-            // Custom behaviour row with absolute positioning for settle time
-            var behaveRow = new TableLayoutPanel 
-            { 
-                AutoSize = true, 
-                ColumnCount = 3, 
-                RowCount = 2, 
-                Margin = new Padding(0, 0, 0, 4)
-            };
-            behaveRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            behaveRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            
-            // Column 1: Hold mode dropdown
-            var holdLabel = new Label { Text = "When a signal is found", AutoSize = true, Margin = new Padding(0, 2, 5, 2) };
-            behaveRow.Controls.Add(holdLabel, 0, 0);
-            _cmbHold.Dock = DockStyle.Fill;
-            behaveRow.Controls.Add(_cmbHold, 0, 1);
-            
-            // Column 2: Hold time numeric (with right margin)
-            var holdTimeLabel = new Label { Text = "Hold / drop time (s)", AutoSize = true, Margin = new Padding(0, 2, 5, 2) };
-            behaveRow.Controls.Add(holdTimeLabel, 1, 0);
-            _numHold.Dock = DockStyle.None;
-            _numHold.Margin = new Padding(0, 0, 20, 0);
-            behaveRow.Controls.Add(_numHold, 1, 1);
-            
-            // Column 3: Settle time numeric (positioned absolutely)
-            var settleTimeLabel = new Label 
-            { 
-                Text = "Settle time (ms)", 
-                AutoSize = true, 
-                Margin = new Padding(0, 2, -60, 2), 
-                Location = new Point(-60, 0),
-                ForeColor = Color.Yellow,
-                Font = new Font("Consolas", 9f)
-            };
-            behaveRow.Controls.Add(settleTimeLabel, 2, 0);
-            _numSettle.Dock = DockStyle.None;
-            _numSettle.Location = new Point(-60, 0);
-            _numSettle.ForeColor = Color.Yellow;
-            _numSettle.Font = new Font("Consolas", 9f);
-            behaveRow.Controls.Add(_numSettle, 2, 1);
-            
+            var behaveRow = FieldRow(("When a signal is found", _cmbHold),
+                ("Hold / drop time (s)", _numHold), ("Settle time (ms)", _numSettle));
             _cardBehave = AddScanCard("Behaviour", Stack(behaveRow, checks));
             _cardControl = AddScanCard("Scan Control", Stack(
                 ButtonRow(_btnScanToggle, _btnRobotScan),
@@ -229,13 +191,13 @@ namespace RandySDR
             var card = new CardGroupBox
             {
                 Text = title,
-                Padding = new Padding(12, 8, 12, 10),
+                Padding = new Padding(10, 4, 10, 8),
             };
             content.Dock = DockStyle.Fill;
             card.Controls.Add(content);
             int height = weight > 0
                 ? (title == "Activity Graph" ? 320 : title == "Scan Robot" ? 560 : 220)
-                : content.GetPreferredSize(new Size(Math.Max(620, numFrequency.MinimumSize.Width), 0)).Height + card.HeaderHeight + card.Padding.Vertical + 12;
+                : content.GetPreferredSize(new Size(500, 0)).Height + card.HeaderHeight + card.Padding.Vertical;
             AddWorkspaceCard(card, "scan-" + title.ToLowerInvariant().Replace(' ', '-'), height);
             return card;
         }
@@ -279,82 +241,66 @@ namespace RandySDR
             };
 
         private static Button NewButton(string text) =>
-            new() { Text = text, Dock = DockStyle.Fill, MinimumSize = new Size(0, 36), Margin = new Padding(0, 2, 8, 2) };
+            new() { Text = text, AutoSize = true, MinimumSize = new Size(0, 30), Margin = new Padding(0, 2, 8, 2) };
 
-        /// <summary>One row of equally wide columns, each a caption above its control.</summary>
-        private static TableLayoutPanel FieldRow(params (object? Caption, Control Control)[] fields)
+        private static FlowLayoutPanel CompactRow(params Control[] controls)
         {
-            var t = new TableLayoutPanel 
-            { 
-                AutoSize = true, 
-                ColumnCount = fields.Length, 
-                RowCount = 2, 
-                Margin = new Padding(0, 0, 0, 4),
-                Padding = new Padding(0, 0, 0, 0)
+            var row = new FlowLayoutPanel
+            {
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty
             };
-            t.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            t.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            
-            for (int i = 0; i < fields.Length; i++)
+            foreach (var control in controls)
             {
-                t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / fields.Length));
+                control.Dock = DockStyle.None;
+                control.Anchor = AnchorStyles.Left;
+                row.Controls.Add(control);
             }
-            
-            for (int i = 0; i < fields.Length; i++)
-            {
-                var caption = fields[i].Caption switch
-                {
-                    Label l => l,
-                    string s when s.Contains("Hold / drop time") => new Label { Text = s, AutoSize = true, Margin = new Padding(0, 2, 5, 2) },
-                    string s when s.Contains("Settle time") => new Label { Text = s, AutoSize = true, Margin = new Padding(0, 2, 3, 2) },
-                    string s => new Label { Text = s, AutoSize = true, Margin = new Padding(0, 2, 3, 2) },
-                    _ => null
-                };
-                if (caption != null) t.Controls.Add(caption, i, 0);
-                
-                var ctrl = fields[i].Control;
-                if (ctrl is NumericUpDown numCtrl && numCtrl.Width > 0)
-                {
-                    ctrl.Dock = DockStyle.None;
-                }
-                else
-                {
-                    ctrl.Dock = DockStyle.Fill;
-                }
-                t.Controls.Add(ctrl, i, 1);
-            }
-            return t;
-        }
-
-        private static TableLayoutPanel OptionRow(CheckBox option, string caption, NumericUpDown value)
-        {
-            var row = new TableLayoutPanel { AutoSize = true, ColumnCount = 3, RowCount = 1, Margin = new Padding(0, 2, 0, 4) };
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
-            option.Anchor = AnchorStyles.Left;
-            option.Dock = DockStyle.None;
-            var label = new Label { Text = caption, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 0) };
-            value.Margin = Padding.Empty;
-            value.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            value.Dock = DockStyle.None;
-            row.Controls.Add(option, 0, 0);
-            row.Controls.Add(label, 1, 0);
-            row.Controls.Add(value, 2, 0);
             return row;
         }
 
-        private static TableLayoutPanel ButtonRow(params Button[] buttons)
+        /// <summary>Keeps each caption with its field, wrapping whole fields on narrow cards.</summary>
+        private static FlowLayoutPanel FieldRow(params (object? Caption, Control Control)[] fields)
         {
-            var t = new TableLayoutPanel { AutoSize = true, ColumnCount = buttons.Length, RowCount = 1, Margin = new Padding(0, 2, 0, 2) };
-            t.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            for (int i = 0; i < buttons.Length; i++)
+            var row = CompactRow();
+            foreach (var field in fields)
             {
-                t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / buttons.Length));
-                t.Controls.Add(buttons[i], i, 0);
+                var caption = field.Caption switch
+                {
+                    Label l => l,
+                    string s => new Label { Text = s, AutoSize = true, Margin = new Padding(0, 2, 3, 2) },
+                    _ => null
+                };
+                var column = new TableLayoutPanel
+                {
+                    AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                    ColumnCount = 1, RowCount = 2, Margin = new Padding(0, 0, 8, 4)
+                };
+                column.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                column.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                column.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                if (caption != null) column.Controls.Add(caption, 0, 0);
+                field.Control.Dock = DockStyle.None;
+                field.Control.Margin = new Padding(0, 0, 0, 4);
+                column.Controls.Add(field.Control, 0, 1);
+                row.Controls.Add(column);
             }
-            return t;
+            return row;
         }
+
+        private static FlowLayoutPanel OptionRow(CheckBox option, string caption, NumericUpDown value)
+        {
+            value.Width = 70;
+            var label = new Label { Text = caption, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 0) };
+            value.Margin = Padding.Empty;
+            var field = CompactRow(label, value);
+            field.Dock = DockStyle.None;
+            field.WrapContents = false;
+            field.Margin = new Padding(0, 0, 0, 4);
+            return CompactRow(option, field);
+        }
+
+        private static FlowLayoutPanel ButtonRow(params Button[] buttons) => CompactRow(buttons);
 
         /// <summary>Caption, a stretching list, and a row of buttons underneath.</summary>
         private static TableLayoutPanel ListSection(string? caption, Control list, params Button[] buttons)

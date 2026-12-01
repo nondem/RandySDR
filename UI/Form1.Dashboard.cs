@@ -49,7 +49,6 @@ namespace RandySDR
 
         private void InitializeDashboard()
         {
-            _defaultDashboard = CreateBuiltInDashboard(false);
             foreach (var card in _defaultCards)
             {
                 _panelVisibility.Add(card, true);
@@ -75,6 +74,7 @@ namespace RandySDR
                 };
                 _panelMenu.DropDownItems.Add(item);
             }
+            _defaultDashboard = CreateBuiltInDashboard(false);
             _dashboardReady = true;
             var store = new DashboardLayoutStore(LayoutDirectory);
             if (store.Exists)
@@ -96,31 +96,60 @@ namespace RandySDR
         private void WrapDashboardContent(CardGroupBox card)
         {
             Control[] children = card.Controls.Cast<Control>().ToArray();
-            int minimumWidth = card == groupBox2
-                ? 360
-                : Math.Max(360, card.ClientSize.Width - card.Padding.Horizontal);
+            int minimumWidth = 360;
             int minimumHeight = Math.Max(60, _minimumCardHeights[card] - card.HeaderHeight - card.Padding.Vertical);
-            foreach (var child in children.Where(c => c.Dock == DockStyle.None))
+            Control? settings = children.Length == 1 && children[0].AutoSize ? children[0] : null;
+            foreach (var child in children.Where(c => c.Dock == DockStyle.None && c != settings))
             {
                 minimumWidth = Math.Max(minimumWidth, child.Right + child.Margin.Right);
                 minimumHeight = Math.Max(minimumHeight, child.Bottom + child.Margin.Bottom);
             }
             var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
-            var content = new Panel { Location = Point.Empty, BackColor = card.BackColor };
+            var content = new Panel { Location = Point.Empty, BackColor = card.BackColor, Margin = Padding.Empty };
             card.Controls.Clear();
             foreach (var child in children)
             {
                 content.Controls.Add(child);
             }
+            if (settings != null) settings.Dock = DockStyle.Top;
             card.BackColorChanged += (_, _) => content.BackColor = card.BackColor;
             viewport.Controls.Add(content);
             card.Controls.Add(viewport);
+            bool resizing = false;
             void ResizeContent()
             {
-                content.Size = new Size(Math.Max(minimumWidth, viewport.ClientSize.Width),
-                    Math.Max(minimumHeight, viewport.ClientSize.Height));
+                if (resizing) return;
+                resizing = true;
+                try
+                {
+                    // Measure before scrollbars so a previously wrapped row cannot keep an unnecessary scrollbar.
+                    int availableWidth = viewport.ClientSize.Width
+                        + (viewport.VerticalScroll.Visible ? SystemInformation.VerticalScrollBarWidth : 0);
+                    int availableHeight = viewport.ClientSize.Height
+                        + (viewport.HorizontalScroll.Visible ? SystemInformation.HorizontalScrollBarHeight : 0);
+                    int width = Math.Max(minimumWidth, availableWidth);
+                    int height = settings == null ? minimumHeight : settings.GetPreferredSize(new Size(width, 0)).Height;
+                    bool horizontal = width > availableWidth;
+                    if (horizontal) availableHeight -= SystemInformation.HorizontalScrollBarHeight;
+                    if (height > availableHeight)
+                    {
+                        availableWidth -= SystemInformation.VerticalScrollBarWidth;
+                        width = Math.Max(minimumWidth, availableWidth);
+                        height = settings == null ? minimumHeight : settings.GetPreferredSize(new Size(width, 0)).Height;
+                        if (!horizontal && width > availableWidth)
+                            availableHeight -= SystemInformation.HorizontalScrollBarHeight;
+                    }
+                    content.Size = new Size(width, Math.Max(height, Math.Max(0, availableHeight)));
+                }
+                finally { resizing = false; }
             }
             viewport.ClientSizeChanged += (_, _) => ResizeContent();
+            card.Layout += (_, _) =>
+            {
+                ResizeContent();
+                viewport.PerformLayout();
+            };
+            if (settings != null) settings.SizeChanged += (_, _) => ResizeContent();
             ResizeContent();
         }
 
@@ -258,8 +287,16 @@ namespace RandySDR
             foreach (var card in _defaultCards)
             {
                 int column = Array.IndexOf(heights, heights.Min());
-                int height = compact ? Math.Max(card.HeaderHeight + 90, Math.Min(_minimumCardHeights[card], 200))
-                    : _minimumCardHeights[card];
+                var viewport = card.Controls.OfType<Panel>().SingleOrDefault();
+                var content = viewport?.Controls[0];
+                Control? settings = content?.Controls.Count == 1 && content.Controls[0].AutoSize
+                    ? content.Controls[0] : null;
+                int preferredHeight = settings == null ? _minimumCardHeights[card]
+                    : settings.GetPreferredSize(new Size(Math.Max(360, width - card.Padding.Horizontal), 0)).Height
+                        + card.HeaderHeight + card.Padding.Vertical;
+                preferredHeight = Math.Max(_dashboardMinimum[card].Height, preferredHeight);
+                int height = compact ? Math.Max(card.HeaderHeight + 90, Math.Min(preferredHeight, 200))
+                    : preferredHeight;
                 layout.Panels.Add(new DashboardPanelLayout
                 {
                     Id = card.Name, X = column * (width + 10), Y = heights[column],

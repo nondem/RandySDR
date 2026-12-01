@@ -11,6 +11,16 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        ApplicationConfiguration.Initialize();
+#pragma warning disable WFO5001
+        Application.SetColorMode(SystemColorMode.Dark);
+#pragma warning restore WFO5001
+        if (args.Contains("--content-layout-only"))
+        {
+            CheckCompactPanelContents();
+            Console.WriteLine("Compact panel content checks passed.");
+            return;
+        }
         if (args.Contains("--gain-only"))
         {
             CheckGainControls();
@@ -25,14 +35,18 @@ internal static class Program
             Console.WriteLine("Live scan range and mode checks passed.");
             return;
         }
-        CheckGainControls();
-        CheckFrequencyWheel();
-        CheckDriverConfigurationResults();
-        CheckDeviceOpening();
-        CheckLiveScanRange();
-        CheckRobotScanModes();
-        if (Environment.GetEnvironmentVariable("RANDYSDR_HARDWARE_CHECK") == "1")
-            CheckRealDeviceOpening();
+        CheckCompactPanelContents();
+        if (!args.Contains("--dashboard-only"))
+        {
+            CheckGainControls();
+            CheckFrequencyWheel();
+            CheckDriverConfigurationResults();
+            CheckDeviceOpening();
+            CheckLiveScanRange();
+            CheckRobotScanModes();
+            if (Environment.GetEnvironmentVariable("RANDYSDR_HARDWARE_CHECK") == "1")
+                CheckRealDeviceOpening();
+        }
         string directory = Path.Combine(Path.GetTempPath(), "RandySDR-dashboard-check-" + Guid.NewGuid());
         Directory.CreateDirectory(directory);
         try
@@ -49,7 +63,8 @@ internal static class Program
                 var tuningContent = tuning.Controls.OfType<Panel>().Single().Controls[0];
                 var frequencySelector = tuningContent.Controls.OfType<FrequencySelector>().Single();
                 var scanViewport = scan.Controls.OfType<Panel>().Single();
-                Check(tuningContent.Controls.Count == 1 && tuning.Height == frequencySelector.Bottom + 10,
+                Check(tuningContent.Controls.Count == 1
+                    && tuning.Height == tuning.HeaderHeight + frequencySelector.Bottom + tuning.Padding.Vertical,
                     "The default tuning card should contain only the compact frequency selector, with minimal height.");
                 var tuningViewport = tuning.Controls.OfType<Panel>().Single();
                 tuning.Width = Math.Max(650, frequencySelector.Right + 60);
@@ -749,6 +764,108 @@ internal static class Program
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    private static void CheckCompactPanelContents()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "RandySDR-content-check-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var form = CreateForm(directory);
+            Call(form, "SelectDashboardDefault");
+            var cards = Field<Panel>(form, "_workspace").Controls.OfType<CardGroupBox>().ToArray();
+            for (int i = 0; i < cards.Length; i++)
+            for (int j = i + 1; j < cards.Length; j++)
+                Check(!cards[i].Bounds.IntersectsWith(cards[j].Bounds),
+                    $"Content-sized default cards {cards[i].Text} and {cards[j].Text} must not overlap.");
+            foreach (var card in cards)
+            {
+                var viewport = card.Controls.OfType<Panel>().Single();
+                if (viewport.Controls[0].Controls[0].AutoSize)
+                    Check(!viewport.VerticalScroll.Visible,
+                        $"{card.Text} should fit its content-sized default height without a vertical scrollbar "
+                        + $"(card {card.Size}, viewport {viewport.ClientSize}, content {viewport.Controls[0].Size}, "
+                        + $"root {viewport.Controls[0].Controls[0].Size}, "
+                        + $"preferred {viewport.Controls[0].Controls[0].GetPreferredSize(new Size(viewport.ClientSize.Width, 0))}, "
+                        + $"full width preferred {viewport.Controls[0].Controls[0].GetPreferredSize(new Size(card.Width - card.Padding.Horizontal, 0))}).");
+            }
+            foreach (string id in new[] { "device", "audio", "gain", "demodulation",
+                "advanced-tuning", "spectrum", "scan-scan-range", "scan-detection", "scan-behaviour",
+                "scan-scan-control", "scan-scan-robot", "scan-detection-log", "scan-locked-out-frequencies" })
+            {
+                var card = FindCard(form, id);
+                var viewport = card.Controls.OfType<Panel>().Single();
+                var content = viewport.Controls[0];
+                foreach (int width in new[] { 420, 560, 900, 420 })
+                {
+                    card.Size = new Size(width, 600);
+                    Application.DoEvents();
+                    Check(content.Width == viewport.ClientSize.Width && !viewport.HorizontalScroll.Visible,
+                        $"{id} must use its available width without retaining an oversized canvas at {width}px "
+                        + $"(content {content.Bounds}, viewport {viewport.ClientSize}, display {viewport.DisplayRectangle}, "
+                        + $"horizontal scroll {viewport.HorizontalScroll.Visible}, root {content.Controls[0].Bounds}).");
+                    Check(content.Controls[0].Bottom <= content.Height,
+                        $"{id} must keep wrapped rows reachable at {width}px.");
+                    CheckLayoutBounds(content.Controls[0], id, width);
+                }
+            }
+
+            var range = FindCard(form, "scan-scan-range");
+            range.Width = 900;
+            Application.DoEvents();
+            var start = Field<NumericUpDown>(form, "_numStart");
+            var stop = Field<NumericUpDown>(form, "_numStop");
+            var step = Field<NumericUpDown>(form, "_numStep");
+            Check(step.PointToScreen(Point.Empty).X + step.Width - start.PointToScreen(Point.Empty).X < 440,
+                "Scan range numbers must stay together instead of spreading across equal-width columns.");
+            Check(start.PointToScreen(Point.Empty).Y == stop.PointToScreen(Point.Empty).Y
+                && stop.PointToScreen(Point.Empty).Y == step.PointToScreen(Point.Empty).Y,
+                "The three scan range numbers must share a row when there is room.");
+
+            var audio = FindCard(form, "audio");
+            audio.Size = new Size(560, 500);
+            Application.DoEvents();
+            var volume = Field<TrackBar>(form, "trackVolume");
+            var squelch = Field<TrackBar>(form, "trackSquelch");
+            var mute = Field<Button>(form, "_btnMute");
+            Check(volume.Height <= 40 && squelch.Height <= 40 && mute.Height <= 40,
+                "Growing the audio card must not inflate sliders or buttons.");
+            Check(squelch.PointToScreen(Point.Empty).Y - volume.PointToScreen(Point.Empty).Y <= 44,
+                "Audio rows must stay compact instead of dividing the card height into thirds.");
+
+            var detection = FindCard(form, "scan-detection");
+            detection.Size = new Size(420, 120);
+            Application.DoEvents();
+            var detectionViewport = detection.Controls.OfType<Panel>().Single();
+            Check(detectionViewport.VerticalScroll.Visible && !detectionViewport.HorizontalScroll.Visible,
+                "A short detection card must scroll vertically without forcing horizontal scrolling.");
+            detection.Size = new Size(240, 120);
+            Application.DoEvents();
+            Check(detectionViewport.HorizontalScroll.Visible,
+                "A card narrower than its usable content must still offer horizontal scrolling.");
+            detection.Size = new Size(560, 600);
+            Application.DoEvents();
+            Check(!detectionViewport.VerticalScroll.Visible && !detectionViewport.HorizontalScroll.Visible,
+                "Growing a card again must remove scrollbars that are no longer needed.");
+        }
+        finally
+        {
+            foreach (string file in Directory.GetFiles(directory)) File.Delete(file);
+            Directory.Delete(directory);
+        }
+    }
+
+    private static void CheckLayoutBounds(Control parent, string id, int width)
+    {
+        foreach (Control child in parent.Controls)
+        {
+            Check(child.Left >= 0 && child.Right <= parent.ClientSize.Width
+                && child.Top >= 0 && child.Bottom <= parent.ClientSize.Height,
+                $"{id} at {width}px clips {child.GetType().Name} '{child.Text}': {child.Bounds} in {parent.ClientSize}.");
+            if (child is Panel)
+                CheckLayoutBounds(child, id, width);
+        }
+    }
 
     private static Form1 CreateForm(string directory)
     {

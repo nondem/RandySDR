@@ -107,7 +107,7 @@ namespace RandySDR
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
             var clipsSection = ListSection(null, _lstRobotClips, btnPlay, btnStar, btnWrong, btnRedo, btnDelete, btnDeleteJunk, btnOpen);
             clipsSection.Controls.RemoveAt(0);
-            var clipHeader = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
+            var clipHeader = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty };
             clipHeader.Controls.Add(new Label { Text = "Recent clips", AutoSize = true, Margin = new Padding(0, 7, 8, 0) });
             var btnDetails = new Button { Text = "View details", AutoSize = true, Enabled = false };
             clipHeader.Controls.Add(btnDetails);

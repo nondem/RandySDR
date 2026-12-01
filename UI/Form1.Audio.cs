@@ -72,16 +72,17 @@ namespace RandySDR
         /// <summary>Rebuilds the Audio group as a table: Volume / Squelch (+Auto) / Signal meter with squelch marker.</summary>
         private void BuildAudioPanel()
         {
-            var table = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 3, Margin = Padding.Empty };
-            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130));
+            var table = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, RowCount = 3, Margin = Padding.Empty };
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 85));
-            for (int r = 0; r < 3; r++) table.RowStyles.Add(new RowStyle(SizeType.Percent, 33.3f));
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            for (int r = 0; r < 3; r++) table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             groupBoxAudio.Controls.Clear();
+            groupBoxAudio.Padding = new Padding(10, 4, 10, 8);
             foreach (var l in new[] { lblVolume, lblSquelch, lblSignalStrength })
             {
-                l.AutoSize = false;
+                l.AutoSize = true;
                 l.Dock = DockStyle.Fill;
                 l.TextAlign = ContentAlignment.MiddleLeft;
             }
@@ -90,9 +91,13 @@ namespace RandySDR
             {
                 t.Dock = DockStyle.Fill;
                 t.Margin = Padding.Empty;
+                t.AutoSize = false;
+                t.Height = 32;
+                t.MinimumSize = new Size(140, 32);
             }
             progressSignal.Dock = DockStyle.Fill;
-            progressSignal.Margin = new Padding(4, 8, 4, 8);
+            progressSignal.Margin = new Padding(4, 4, 0, 4);
+            progressSignal.Height = 24;
             progressSignal.Minimum = 0;
             progressSignal.Maximum = 100;
 
@@ -100,12 +105,12 @@ namespace RandySDR
             progressSignal.Controls.Add(_squelchMarker);
             progressSignal.Resize += (_, _) => { _squelchMarker.Height = progressSignal.Height; UpdateSquelchUi(); };
 
-            _btnMute = new Button { Text = _userMuted ? "Unmute" : "Mute", Dock = DockStyle.Fill, Margin = new Padding(4, 6, 0, 6) };
+            _btnMute = new Button { Text = _userMuted ? "Unmute" : "Mute", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(4, 0, 0, 2) };
             _btnMute.Click += btnMute_Click;
             var muteTip = new ToolTip();
             muteTip.SetToolTip(_btnMute, "Mute or unmute audio without changing the volume.");
 
-            _btnSquelchAuto = new Button { Text = "Auto", Dock = DockStyle.Fill, Margin = new Padding(4, 6, 0, 6) };
+            _btnSquelchAuto = new Button { Text = "Auto", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(4, 0, 0, 2) };
             _btnSquelchAuto.Click += btnSquelchAuto_Click;
             new ToolTip().SetToolTip(_btnSquelchAuto, "While receiving, tune to a quiet spot and click to set manual squelch 4 dB above the measured peak. Unavailable during scanning or linked mode.");
             new ToolTip().SetToolTip(trackSquelch, "0 = off. Squelch opens when the in-channel signal exceeds the orange marker on the Signal bar.");
@@ -120,6 +125,8 @@ namespace RandySDR
             table.Controls.Add(progressSignal, 1, 2);
             table.SetColumnSpan(progressSignal, 2);
             groupBoxAudio.Controls.Add(table);
+            groupBoxAudio.Height = table.GetPreferredSize(new Size(500, 0)).Height
+                + groupBoxAudio.HeaderHeight + groupBoxAudio.Padding.Vertical;
             UpdateSquelchUi();
         }
 
