@@ -51,105 +51,103 @@ internal static class Program
         Directory.CreateDirectory(directory);
         try
         {
-            File.WriteAllText(Path.Combine(directory, "panel-sizes.json"), "device:999");
+            File.WriteAllText(Path.Combine(directory, "panel-sizes.json"), "radio:999");
             Size savedSize;
             Point savedLocation;
             using (var form = CreateForm(directory))
             {
-                var device = FindCard(form, "device");
-                var audio = FindCard(form, "audio");
+                var radio = FindCard(form, "radio");
                 var scan = FindCard(form, "scan-scan-range");
-                var tuning = FindCard(form, "tuning");
-                var tuningContent = tuning.Controls.OfType<Panel>().Single().Controls[0];
-                var frequencySelector = tuningContent.Controls.OfType<FrequencySelector>().Single();
                 var scanViewport = scan.Controls.OfType<Panel>().Single();
-                Check(tuningContent.Controls.Count == 1
-                    && tuning.Height == tuning.HeaderHeight + frequencySelector.Bottom + tuning.Padding.Vertical,
-                    "The default tuning card should contain only the compact frequency selector, with minimal height.");
-                var tuningViewport = tuning.Controls.OfType<Panel>().Single();
-                tuning.Width = Math.Max(650, frequencySelector.Right + 60);
-                Application.DoEvents();
-                Check(tuningContent.Width == tuningViewport.ClientSize.Width,
-                    "The compact tuning card must not retain its old oversized content width.");
+                Check(radio.Text == "Radio", "The consolidated controls must appear in a Radio card.");
+                foreach (string controlName in new[] { "cmbDevices", "numFrequency", "trackVolume", "trackTunerGain",
+                    "rdoDemodWideFm", "numSampleRate", "chkSwapIQ" })
+                {
+                    var control = form.Controls.Find(controlName, true).Single();
+                    var parent = control.Parent;
+                    while (parent != null && parent != radio) parent = parent.Parent;
+                    Check(parent == radio, $"{controlName} must be inside the Radio card.");
+                }
                 scanViewport.Enabled = true;
                 Check(scanViewport.Controls[0].Controls.Cast<Control>().All(c => c.Enabled),
                     "Reparented scanner content must become usable when its viewport is enabled.");
-                Check(device.Height == 999, "Legacy panel height should be migrated.");
-                var handles = device.Controls.Cast<Control>().Where(c => c.GetType().Name == "DashboardResizeHandle").ToArray();
+                Check(radio.Height == 999, $"Legacy panel height should be migrated (was {radio.Height}).");
+                var handles = radio.Controls.Cast<Control>().Where(c => c.GetType().Name == "DashboardResizeHandle").ToArray();
                 Check(handles.Length == 3 && handles.All(h => h.Visible), "Unlocked panels need three resize handles.");
                 var corner = handles.Single(c => c.Width == 14 && c.Height == 14);
                 var origin = new Point(corner.Width / 2, corner.Height / 2);
                 var screen = corner.PointToScreen(origin);
-                int oldWidth = device.Width, oldHeight = device.Height;
+                int oldWidth = radio.Width, oldHeight = radio.Height;
                 Mouse(corner, "OnMouseDown", origin);
                 Mouse(corner, "OnMouseMove", corner.PointToClient(new Point(screen.X + 80, screen.Y + 60)));
                 Mouse(corner, "OnMouseUp", corner.PointToClient(new Point(screen.X + 80, screen.Y + 60)));
-                Check(device.Width > oldWidth && device.Height > oldHeight, "Corner must resize both dimensions.");
+                Check(radio.Width > oldWidth && radio.Height > oldHeight, "Corner must resize both dimensions.");
                 var right = handles.Single(h => h.Width == 6);
                 var rightStart = new Point(2, 8);
                 screen = right.PointToScreen(rightStart);
-                int heightBefore = device.Height;
-                int widthBeforeRight = device.Width;
+                int heightBefore = radio.Height;
+                int widthBeforeRight = radio.Width;
                 Mouse(right, "OnMouseDown", rightStart);
                 Mouse(right, "OnMouseMove", right.PointToClient(new Point(screen.X + 50, screen.Y)));
                 Mouse(right, "OnMouseUp", right.PointToClient(new Point(screen.X + 50, screen.Y)));
-                Check(device.Height == heightBefore && device.Width > widthBeforeRight, "Horizontal resize must change only width.");
+                Check(radio.Height == heightBefore && radio.Width > widthBeforeRight, "Horizontal resize must change only width.");
                 var bottom = handles.Single(h => h.Height == 6);
                 var bottomStart = new Point(8, 2);
                 screen = bottom.PointToScreen(bottomStart);
-                int widthBefore = device.Width;
+                int widthBefore = radio.Width;
                 Mouse(bottom, "OnMouseDown", bottomStart);
                 Mouse(bottom, "OnMouseMove", bottom.PointToClient(new Point(screen.X, screen.Y + 50)));
                 Mouse(bottom, "OnMouseUp", bottom.PointToClient(new Point(screen.X, screen.Y + 50)));
-                Check(device.Width == widthBefore && device.Height > heightBefore, "Vertical resize must not change width.");
-                var sizeBeforeCancel = device.Size;
+                Check(radio.Width == widthBefore && radio.Height > heightBefore, "Vertical resize must not change width.");
+                var sizeBeforeCancel = radio.Size;
                 screen = right.PointToScreen(rightStart);
                 Mouse(right, "OnMouseDown", rightStart);
                 Mouse(right, "OnMouseMove", right.PointToClient(new Point(screen.X + 40, screen.Y)));
                 right.Capture = false;
-                Check(device.Size == sizeBeforeCancel, "Losing capture must cancel resizing.");
+                Check(radio.Size == sizeBeforeCancel, "Losing capture must cancel resizing.");
                 screen = right.PointToScreen(rightStart);
                 Mouse(right, "OnMouseDown", rightStart);
                 Mouse(right, "OnMouseMove", right.PointToClient(new Point(screen.X - 10000, screen.Y)));
                 Mouse(right, "OnMouseUp", right.PointToClient(new Point(screen.X - 10000, screen.Y)));
-                Check(device.Width == 240 && device.Height == sizeBeforeCancel.Height,
+                Check(radio.Width == 800 && radio.Height == sizeBeforeCancel.Height,
                     "Horizontal resizing must respect the minimum width without changing height.");
                 screen = right.PointToScreen(rightStart);
                 Mouse(right, "OnMouseDown", rightStart);
-                Mouse(right, "OnMouseMove", right.PointToClient(new Point(screen.X + sizeBeforeCancel.Width - device.Width, screen.Y)));
-                Mouse(right, "OnMouseUp", right.PointToClient(new Point(screen.X + sizeBeforeCancel.Width - 240, screen.Y)));
-                savedSize = device.Size;
+                Mouse(right, "OnMouseMove", right.PointToClient(new Point(screen.X + sizeBeforeCancel.Width - radio.Width, screen.Y)));
+                Mouse(right, "OnMouseUp", right.PointToClient(new Point(screen.X + sizeBeforeCancel.Width - 800, screen.Y)));
+                savedSize = radio.Size;
 
-                Point start = new(50, Math.Max(2, device.HeaderHeight / 2));
-                screen = device.PointToScreen(start);
-                Mouse(device, "OnMouseDown", start);
-                Mouse(device, "OnMouseMove", device.PointToClient(new Point(screen.X + 100, screen.Y + 80)));
-                Mouse(device, "OnMouseUp", device.PointToClient(new Point(screen.X + 100, screen.Y + 80)));
-                Check(!device.Collapsed, "Dragging the header must not collapse the panel.");
-                savedLocation = device.Location;
+                Point start = new(50, Math.Max(2, radio.HeaderHeight / 2));
+                screen = radio.PointToScreen(start);
+                Mouse(radio, "OnMouseDown", start);
+                Mouse(radio, "OnMouseMove", radio.PointToClient(new Point(screen.X + 100, screen.Y + 80)));
+                Mouse(radio, "OnMouseUp", radio.PointToClient(new Point(screen.X + 100, screen.Y + 80)));
+                Check(!radio.Collapsed, "Dragging the header must not collapse the panel.");
+                savedLocation = radio.Location;
 
                 var menu = Field<ToolStripDropDownButton>(form, "_panelMenu");
-                var audioItem = menu.DropDownItems.OfType<ToolStripMenuItem>().Single(i => i.Tag == audio);
-                audioItem.Checked = false;
-                Check(!audio.Visible, "Panel menu should hide the panel.");
-                Call(form, "FocusDashboardCard", device);
+                var spectrum = FindCard(form, "spectrum");
+                var spectrumItem = menu.DropDownItems.OfType<ToolStripMenuItem>().Single(i => i.Tag == spectrum);
+                spectrumItem.Checked = false;
+                Check(!spectrum.Visible, "Panel menu should hide the panel.");
+                Call(form, "FocusDashboardCard", radio);
                 var workspace = Field<Panel>(form, "_workspace");
-                Check(workspace.Controls.GetChildIndex(device) == 0 && device.WorkspaceFocused,
+                Check(workspace.Controls.GetChildIndex(radio) == 0 && radio.WorkspaceFocused,
                     "Focused panel should be raised and highlighted.");
                 Call(form, "SaveDashboard");
                 Check(File.Exists(Path.Combine(directory, "dashboard-layout.json")), "Save should write a layout file.");
                 Call(form, "SetDashboardLocked", true);
                 Check(handles.All(h => !h.Visible), "Locked layout must hide handles.");
-                Point lockedLocation = device.Location;
-                Mouse(device, "OnMouseDown", start);
-                Mouse(device, "OnMouseMove", new Point(start.X + 100, start.Y + 100));
-                Mouse(device, "OnMouseUp", new Point(start.X + 100, start.Y + 100));
-                Check(device.Location == lockedLocation, "Locked panels must not move.");
+                Point lockedLocation = radio.Location;
+                Mouse(radio, "OnMouseDown", start);
+                Mouse(radio, "OnMouseMove", new Point(start.X + 100, start.Y + 100));
+                Mouse(radio, "OnMouseUp", new Point(start.X + 100, start.Y + 100));
+                Check(radio.Location == lockedLocation, "Locked panels must not move.");
                 Call(form, "SetDashboardLocked", false);
-                device.SetCollapsed(true);
+                radio.SetCollapsed(true);
                 Check(handles.All(h => !h.Visible), "Collapsed panel must hide handles.");
-                device.SetCollapsed(false);
-                Check(device.Size == savedSize, "Expanding must restore custom size.");
+                radio.SetCollapsed(false);
+                Check(radio.Size == savedSize, "Expanding must restore custom size.");
             }
             string path = Path.Combine(directory, "dashboard-layout.json");
             var json = JsonNode.Parse(File.ReadAllText(path))!;
@@ -161,46 +159,44 @@ internal static class Program
             File.WriteAllText(path, json.ToJsonString());
             using (var form = CreateForm(directory))
             {
-                var device = FindCard(form, "device");
-                Check(device.Size == savedSize && device.Location == savedLocation,
+                var radio = FindCard(form, "radio");
+                Check(radio.Size == savedSize && radio.Location == savedLocation,
                     "Saved panel position and size must survive restart.");
-                Check(!FindCard(form, "audio").Visible, "Saved visibility must survive restart.");
-                Check(Field<Panel>(form, "_workspace").Controls.GetChildIndex(device) == 0,
+                Check(!FindCard(form, "spectrum").Visible, "Saved visibility must survive restart.");
+                Check(Field<Panel>(form, "_workspace").Controls.GetChildIndex(radio) == 0,
                     "Saved z-order must survive restart.");
-                var viewport = device.Controls.OfType<Panel>().Single();
-                device.Size = new Size(240, device.HeaderHeight + 70);
+                var viewport = radio.Controls.OfType<Panel>().Single();
+                radio.Size = new Size(240, radio.HeaderHeight + 70);
                 Application.DoEvents();
                 Check(viewport.AutoScroll && viewport.Controls[0].Width >= viewport.ClientSize.Width
                     && viewport.Controls[0].Height >= viewport.ClientSize.Height,
                     "Small panels must retain scrollable content.");
                 Call(form, "SelectDashboardDefault");
-                Check(FindCard(form, "audio").Visible, "Reset must show the default panels.");
+                Check(FindCard(form, "radio").Visible, "Reset must show the default panels.");
                 var choice = Field<ComboBox>(form, "_layoutChoice");
                 choice.SelectedIndex = 1;
-                Check(choice.SelectedIndex == 1 && FindCard(form, "audio").Visible, "Compact preset must be selectable.");
+                Check(choice.SelectedIndex == 1 && FindCard(form, "radio").Visible, "Compact preset must be selectable.");
                 Call(form, "SelectDashboardDefault");
-                var tuning = FindCard(form, "tuning");
-                var tuningContent = tuning.Controls.OfType<Panel>().Single().Controls[0];
-                Check(tuningContent.Controls.Cast<Control>().Where(c => c.Dock == DockStyle.None)
-                    .All(c => c.Right <= tuningContent.Width && c.Bottom <= tuningContent.Height),
-                    "Fixed-position controls must remain reachable inside their scrolling content.");
+                var radioViewport = FindCard(form, "radio").Controls.OfType<Panel>().Single();
+                Check(!radioViewport.HorizontalScroll.Visible,
+                    "The default Radio card must fit its content without horizontal scrolling.");
             }
             var panels = json["Panels"]!.AsArray();
-            var audioState = panels.First(p => (string?)p!["Id"] == "audio");
-            panels.Remove(audioState);
-            var deviceState = panels.First(p => (string?)p!["Id"] == "device")!;
-            deviceState["X"] = 19000;
-            deviceState["Y"] = 19000;
+            var spectrumState = panels.First(p => (string?)p!["Id"] == "spectrum");
+            panels.Remove(spectrumState);
+            var radioState = panels.First(p => (string?)p!["Id"] == "radio")!;
+            radioState["X"] = 19000;
+            radioState["Y"] = 19000;
             json["ViewportWidth"] = 20000;
             json["ViewportHeight"] = 20000;
             File.WriteAllText(path, json.ToJsonString());
             using (var form = CreateForm(directory))
             {
                 var workspaceScroll = Field<Panel>(form, "_workspaceScroll");
-                var device = FindCard(form, "device");
-                Check(device.Left < workspaceScroll.ClientSize.Width && device.Top < workspaceScroll.ClientSize.Height,
+                var radio = FindCard(form, "radio");
+                Check(radio.Left < workspaceScroll.ClientSize.Width && radio.Top < workspaceScroll.ClientSize.Height,
                     "Panels saved within a larger viewport must remain reachable on a smaller viewport.");
-                Check(FindCard(form, "audio").Visible, "Missing saved panels must use their defaults.");
+                Check(FindCard(form, "spectrum").Visible, "Missing saved panels must use their defaults.");
             }
             using (var document = JsonDocument.Parse(File.ReadAllText(path)))
             {
@@ -209,7 +205,7 @@ internal static class Program
             var storeType = typeof(Form1).Assembly.GetType("RandySDR.DashboardLayoutStore")!;
             var store = Activator.CreateInstance(storeType, PrivateInstance, null, new object[] { directory }, null)!;
             var load = storeType.GetMethod("Load", PrivateInstance)!;
-            panels.Add(JsonNode.Parse(deviceState.ToJsonString()));
+            panels.Add(JsonNode.Parse(radioState.ToJsonString()));
             File.WriteAllText(path, json.ToJsonString());
             ExpectInvalidLayout(store, load, "Duplicate panel IDs must be rejected.");
             File.WriteAllText(path, "{");
@@ -352,6 +348,8 @@ internal static class Program
             using (var form = CreateForm(directory))
             using (var gate = new ManualResetEventSlim())
             {
+                var workspaceStatus = Field<Label>(form, "_workspaceStatusLabel");
+                Check(workspaceStatus.Text == "Device closed", "The toolbar must initially show a closed device.");
                 var devices = Field<List<DeviceInfo>>(form, "_devices");
                 devices.Clear();
                 devices.Add(new DeviceInfo { Index = 0, Name = "Test SDR", Serial = "" });
@@ -377,6 +375,7 @@ internal static class Program
                 var status = Field<Label>(form, "lblStatus");
                 Check(!open.Enabled && !list.Enabled && status.Text.Contains("Opening device"),
                     "Opening should be visible and conflicting controls disabled.");
+                Check(workspaceStatus.Text == "Opening device...", "The toolbar must show opening progress.");
                 Check(workerThread != uiThread, "Device opening must run away from the UI thread.");
                 Call(form, "btnOpen_Click", form, EventArgs.Empty);
                 Check(calls == 1, "Repeated open requests must not start another worker.");
@@ -386,9 +385,13 @@ internal static class Program
                 timer.Start();
                 WaitFor(() => ticked, "The UI message loop must remain responsive while opening.");
                 gate.Set();
-                WaitFor(() => !Field<bool>(form, "_deviceOpening"), "Opening did not complete.");
+                WaitFor(() => !Field<bool>(form, "_deviceOpening") && workspaceStatus.Text == "Device opened",
+                    "Opening did not finish updating the toolbar status.");
                 Check(status.Text.Contains("Connected") && !list.Enabled,
                     $"Successful opening must enable the connected state (status: {status.Text}, list enabled: {list.Enabled}).");
+                Check(workspaceStatus.Text == "Device opened",
+                    $"The toolbar must report successful device opening (actual: {workspaceStatus.Text}, "
+                    + $"opening: {Field<bool>(form, "_deviceOpening")}, close: {Field<Button>(form, "btnClose").Enabled}).");
                 Check(Field<CheckBox>(form, "chkTunerAGC").Enabled && Field<RadioButton>(form, "rdoDirectSamplingI").Enabled
                     && Field<TrackBar>(form, "trackTunerGain").Enabled,
                     "The completed device-open workflow must enable gain and input controls.");
@@ -396,6 +399,8 @@ internal static class Program
                 Check(open.Enabled && list.Enabled, "Closing must restore the disconnected controls.");
                 Check(!Field<CheckBox>(form, "chkTunerAGC").Enabled,
                     "The device-close workflow must disable gain controls.");
+                Check(workspaceStatus.Text == "Device closed" && workspaceStatus.ForeColor != Color.Red,
+                    "Closing must restore the toolbar's closed state and normal color.");
             }
 
             using (var form = CreateForm(directory))
@@ -480,8 +485,8 @@ internal static class Program
             var start = Field<NumericUpDown>(form, "_numStart");
             var stop = Field<NumericUpDown>(form, "_numStop");
             var step = Field<NumericUpDown>(form, "_numStep");
-            var preset = Field<ComboBox>(form, "_cmbPreset");
-            preset.SelectedIndex = 1;
+            var preset = Field<CheckedPresetList>(form, "_lstPresets");
+            preset.SetCheckedIndices(new[] { 1 });
             am.Checked = true;
             Call(form, "ToggleScan", false);
             var scanner = Field<SignalScanner>(form, "_scanner");
@@ -519,13 +524,13 @@ internal static class Program
             step.Value = 200m;
             Check(scanner.State == ScanState.Scanning && scanner.ChannelHz[1] - scanner.ChannelHz[0] == 200_000,
                 "Editing the range while locked must resume scanning with the new plan.");
-            preset.SelectedIndex = 3;
+            preset.SetCheckedIndices(new[] { 3 });
             Check(scanner.ChannelHz[0] == 162_400_000 && scanner.ChannelHz.Count == 7
                 && pipeline.Demodulator.Mode == DemodulationMode.NarrowFm,
                 "A preset change must rebuild the active scan plan and apply its mode.");
             automatic.Checked = false;
             wideFm.Checked = true;
-            preset.SelectedIndex = 2;
+            preset.SetCheckedIndices(new[] { 2 });
             Check(pipeline.Demodulator.Mode == DemodulationMode.WideFm,
                 "Changing presets while scanning must preserve manual mode when auto is off.");
             automatic.Checked = true;
@@ -537,11 +542,11 @@ internal static class Program
             automatic.Checked = true;
             Check(pipeline.Demodulator.Mode == DemodulationMode.Am,
                 "Enabling auto on a locked signal must apply that signal's mode.");
-            preset.SelectedIndex = 3;
+            preset.SetCheckedIndices(new[] { 3 });
             Field<ComboBox>(form, "_cmbMethod").SelectedIndex = 1;
             Check(scanner.State == ScanState.Scanning && scanner.ChannelHz.Count == 7,
                 "Changing scan method must keep scanning with the new plan.");
-            preset.SelectedIndex = 6;
+            preset.SetCheckedIndices(new[] { 6 });
             Check(scanner.State == ScanState.Scanning && scanner.ChannelHz.Count == 225
                 && scanner.ChannelHz[0] == 26_065_000 && scanner.ChannelHz[^1] == 28_305_000,
                 "The CB preset must apply its channel plan during scanning.");
@@ -556,6 +561,39 @@ internal static class Program
                 "A CB 38 lock must select LSB and display its label.");
             scanner.Resume();
             Check(scanner.State == ScanState.Scanning, "Resuming a CB lock must continue scanning.");
+            preset.SetItemChecked(1, true);
+            Application.DoEvents();
+            preset.SetItemChecked(9, true);
+            Application.DoEvents();
+            Check(scanner.CurrentRange!.PresetName!.StartsWith("FM broadcast")
+                && scanner.ChannelHz.Count == 100 + 225 + 30_200
+                && pipeline.Demodulator.Mode == DemodulationMode.WideFm,
+                "Changing checked bands while scanning must rebuild all selected ranges.");
+            var hops = ((System.Collections.IEnumerable)Field<object>(scanner, "_hops")).Cast<object>().ToArray();
+            int HopForRange(int index) => Array.FindIndex(hops,
+                hop => (int)hop.GetType().GetProperty("RangeIndex")!.GetValue(hop)! == index);
+            SetField(form, "_noiseFloorDb", -75f);
+            SetField(scanner, "_hopIndex", HopForRange(2));
+            Call(scanner, "BeginHop");
+            Check(scanner.CurrentRange!.PresetName == ScanSettings.LawEnforcementVhfPresetName
+                && scanner.IsBandSettling && pipeline.Demodulator.Mode == DemodulationMode.NarrowFm
+                && float.IsNaN(Field<float>(form, "_noiseFloorDb")),
+                "A band handoff must select its mode and invalidate the previous squelch calibration.");
+            SetField(scanner, "_hopIndex", HopForRange(1));
+            Call(scanner, "BeginHop");
+            int cbIndex = Enumerable.Range(0, scanner.ChannelHz.Count).Single(i => scanner.ChannelHz[i] == 27_555_000);
+            SetField(scanner, "_bandSettling", false);
+            Call(scanner, "Lock", cbIndex, 15d);
+            Check(pipeline.Demodulator.Mode == DemodulationMode.Usb
+                && Field<Label>(form, "_lblScanStatus").Text.Contains("CB 12H"),
+                "A multi-band CB lock must use its channel-specific mode and label.");
+            scanner.Resume();
+            automatic.Checked = false;
+            wideFm.Checked = true;
+            SetField(scanner, "_hopIndex", HopForRange(2));
+            Call(scanner, "BeginHop");
+            Check(pipeline.Demodulator.Mode == DemodulationMode.WideFm,
+                "Band handoffs must not change a manually selected mode.");
             Call(form, "StopScan");
             Check(scanner.State == ScanState.Idle, "Stopping must end scanning after a range change.");
         }
@@ -588,8 +626,9 @@ internal static class Program
                 Field<Button>(form, "btnStop").Enabled = true;
                 var normalButton = Field<Button>(form, "_btnScanToggle");
                 var robotButton = Field<Button>(form, "_btnRobotScan");
-                var preset = Field<ComboBox>(form, "_cmbPreset");
-                preset.SelectedIndex = 5;
+                var preset = Field<CheckedPresetList>(form, "_lstPresets");
+                preset.SetCheckedIndices(new[] { 5 });
+                var workspaceStatus = Field<Label>(form, "_workspaceStatusLabel");
 
                 double hz = 156_000_000;
                 var settings = Field<ScanSettings>(form, "_scanSettings");
@@ -602,6 +641,8 @@ internal static class Program
                 var scanner = Field<SignalScanner>(form, "_scanner");
                 Check(scanner.State == ScanState.Scanning && pipeline.AudioTap == null && scanner.ExtraLockout == null,
                     "Normal scanning must bypass robot capture and lockouts.");
+                Check(workspaceStatus.Text == "Scanning" && workspaceStatus.ForeColor != Color.Red,
+                    "The toolbar must show normal scanning without a lock indicator.");
                 settings.LockoutsMHz.Add(hz / 1e6);
                 bool manualLockout = (bool)typeof(SignalScanner).GetMethod("IsLockedOut", PrivateInstance)!.Invoke(scanner, new object[] { hz })!;
                 settings.LockoutsMHz.Remove(hz / 1e6);
@@ -612,10 +653,18 @@ internal static class Program
                 Check(pipeline.AudioTap == null, "Changing robot settings must not enable capture during a normal scan.");
                 Call(scanner, "Lock", 0, 15d);
                 Check(!robot.Recorder.IsRecording, "Normal scan locks must not start robot recording.");
+                Check(workspaceStatus.Text == $"Scan | LOCK {scanner.LockedHz / 1e6:0.0000} MHz"
+                    && workspaceStatus.ForeColor == Color.Red,
+                    "A normal scan lock must show LOCK and the channel frequency in red.");
                 robotButton.PerformClick();
                 Check(scanner.State == ScanState.Locked, "The inactive robot button must not stop or change a normal scan.");
+                scanner.Resume();
+                Check(workspaceStatus.Text == "Scanning" && workspaceStatus.ForeColor != Color.Red,
+                    "Resuming a locked channel must immediately clear the red lock indicator.");
                 normalButton.PerformClick();
                 Check(scanner.State == ScanState.Idle, "The active normal scan button must stop the scan.");
+                Check(workspaceStatus.Text == "Device started",
+                    "Stopping a scan must still report the receiver as started.");
 
                 robotButton.PerformClick();
                 Check(scanner.State == ScanState.Scanning && pipeline.AudioTap != null
@@ -623,16 +672,43 @@ internal static class Program
                     "Robot scanning must use configured capture and robot lockouts.");
                 Check(robotButton.Text == "Stop robot scan" && !normalButton.Enabled,
                     "The active robot scan must show its stop button and disable normal start.");
+                Check(workspaceStatus.Text == "Robot scan running" && workspaceStatus.ForeColor != Color.Red,
+                    "The toolbar must distinguish robot scanning from normal scanning.");
                 Call(scanner, "Lock", 0, 15d);
                 Check(robot.Recorder.IsRecording, "Robot scan locks must start recording when configured.");
+                Check(workspaceStatus.Text == $"Robot scan | LOCK {scanner.LockedHz / 1e6:0.0000} MHz"
+                    && workspaceStatus.ForeColor == Color.Red,
+                    "A robot lock must retain robot mode while showing LOCK and its frequency in red.");
                 var step = Field<NumericUpDown>(form, "_numStep");
                 step.Value += 1;
                 Check(scanner.State == ScanState.Scanning && !robot.Recorder.IsRecording && pipeline.AudioTap != null,
                     "Replanning a locked robot scan must stop the previous recording but keep robot mode active.");
+                Check(workspaceStatus.Text == "Robot scan running" && workspaceStatus.ForeColor != Color.Red,
+                    "Replanning must clear the lock indicator without losing robot mode.");
+                robot.ScreenerEnabled = true;
+                robot.Config.ScreenerSeconds = 4;
+                Call(scanner, "Lock", 0, 15d);
+                for (int offset = 0; offset < ReceiverPipeline.AudioSampleRate * 4 + 14400; offset += 960)
+                {
+                    var block = new float[960];
+                    for (int i = 0; i < block.Length; i++)
+                        block[i] = 0.5f * (float)Math.Sin(2 * Math.PI * 1000 * (offset + i) / ReceiverPipeline.AudioSampleRate);
+                    robot.Recorder.Enqueue(block, true);
+                }
+                robot.Recorder.Drain();
+                Check(robot.Recorder.ScreeningReason == "tone", "Robot screening must identify the test tone.");
+                string screenedPath = Field<WavClipWriter>(robot.Recorder, "_writer").Path;
+                Call(form, "RobotTick");
+                robot.Recorder.Drain();
+                Check(scanner.State == ScanState.Scanning && !File.Exists(screenedPath)
+                    && !robot.Store.RecentClips(20).Any(c => c.Path == screenedPath),
+                    "A robot screening decision must discard its clip and resume scanning.");
                 robotButton.PerformClick();
                 robot.Recorder.Drain();
                 Check(scanner.State == ScanState.Idle && pipeline.AudioTap == null && scanner.ExtraLockout == null
                     && !robot.Recorder.IsRecording, "Stopping robot scan must detach capture and lockouts.");
+                Check(workspaceStatus.Text == "Device started" && workspaceStatus.ForeColor != Color.Red,
+                    "Stopping robot scanning must clear both robot mode and lock status.");
                 Check(robot.Config.RecordClips && robot.Config.EarlySkip && robot.Config.SpeechEarlySkip,
                     "Switching scan modes must preserve robot settings.");
 
@@ -644,7 +720,17 @@ internal static class Program
                 Call(form, "btnScan_Click", form, EventArgs.Empty);
                 Check(scanner.State == ScanState.Scanning && pipeline.AudioTap == null && scanner.ExtraLockout == null,
                     "The receiver Scan button must start normal scanning.");
-                Call(form, "StopScan");
+                Call(scanner, "Lock", 0, 15d);
+                Call(form, "btnStop_Click", form, EventArgs.Empty);
+                Check(workspaceStatus.Text == "Device stopped" && workspaceStatus.ForeColor != Color.Red,
+                    "Stopping the receiver during a lock must clear LOCK and show the stopped state.");
+                Call(form, "UpdateScanUi");
+                Check(workspaceStatus.Text == "Device stopped",
+                    "Scanner refreshes must not overwrite the receiver's stopped state.");
+                Call(form, "btnClose_Click", form, EventArgs.Empty);
+                Check(workspaceStatus.Text == "Device closed", "Closing a stopped device must update the toolbar.");
+                Call(form, "UpdateControlsState", true);
+                Check(workspaceStatus.Text == "Device opened", "Reopening must clear the prior stopped state.");
             }
         }
         finally
@@ -773,6 +859,25 @@ internal static class Program
         {
             using var form = CreateForm(directory);
             Call(form, "SelectDashboardDefault");
+            var presetList = Field<CheckedPresetList>(form, "_lstPresets");
+            var rangeCard = FindCard(form, "scan-scan-range");
+            void CheckPresetLayout(string layout)
+            {
+                var viewport = rangeCard.Controls.OfType<Panel>().Single();
+                Check(presetList.Visible && presetList.GetItemRectangle(presetList.Items.Count - 1).Bottom <= presetList.ClientSize.Height
+                    && !viewport.VerticalScroll.Visible,
+                    $"{layout} scan range must show the entire preset checklist without scrolling.");
+                int textWidth = presetList.Items.Cast<object>().Max(item =>
+                    TextRenderer.MeasureText(item.ToString(), presetList.Font).Width);
+                Check(presetList.ClientSize.Width >= textWidth + 25,
+                    $"{layout} preset labels must fit beside their checkboxes.");
+            }
+            CheckPresetLayout("Default");
+            Field<ComboBox>(form, "_layoutChoice").SelectedIndex = 1;
+            Application.DoEvents();
+            CheckPresetLayout("Compact");
+            Call(form, "SelectDashboardDefault");
+            Application.DoEvents();
             var cards = Field<Panel>(form, "_workspace").Controls.OfType<CardGroupBox>().ToArray();
             for (int i = 0; i < cards.Length; i++)
             for (int j = i + 1; j < cards.Length; j++)
@@ -789,14 +894,14 @@ internal static class Program
                         + $"preferred {viewport.Controls[0].Controls[0].GetPreferredSize(new Size(viewport.ClientSize.Width, 0))}, "
                         + $"full width preferred {viewport.Controls[0].Controls[0].GetPreferredSize(new Size(card.Width - card.Padding.Horizontal, 0))}).");
             }
-            foreach (string id in new[] { "device", "audio", "gain", "demodulation",
-                "advanced-tuning", "spectrum", "scan-scan-range", "scan-detection", "scan-behaviour",
+            foreach (string id in new[] { "radio", "spectrum", "scan-scan-range", "scan-detection", "scan-behaviour",
                 "scan-scan-control", "scan-scan-robot", "scan-detection-log", "scan-locked-out-frequencies" })
             {
                 var card = FindCard(form, id);
                 var viewport = card.Controls.OfType<Panel>().Single();
                 var content = viewport.Controls[0];
-                foreach (int width in new[] { 420, 560, 900, 420 })
+                int[] widths = id == "radio" ? new[] { 800, 900, 1000, 800 } : new[] { 420, 560, 900, 420 };
+                foreach (int width in widths)
                 {
                     card.Size = new Size(width, 600);
                     Application.DoEvents();
@@ -822,8 +927,20 @@ internal static class Program
                 && stop.PointToScreen(Point.Empty).Y == step.PointToScreen(Point.Empty).Y,
                 "The three scan range numbers must share a row when there is room.");
 
-            var audio = FindCard(form, "audio");
-            audio.Size = new Size(560, 500);
+            var radio = FindCard(form, "radio");
+            radio.Size = new Size(800, 900);
+            Application.DoEvents();
+            var radioViewport = radio.Controls.OfType<Panel>().Single();
+            var radioSections = radioViewport.Controls[0].Controls[0];
+            Check(!radioViewport.VerticalScroll.Visible && !radioViewport.HorizontalScroll.Visible,
+                "The compact Radio layout must fit at its minimum width when given its content height.");
+            Check(radioSections.Height < 710,
+                $"Radio sections must use less than the previous 710px fixed-row height (was {radioSections.Height}px).");
+            Check(Field<Control>(form, "numFrequency").Parent!.Parent!.Top
+                == Field<Control>(form, "trackVolume").Parent!.Parent!.Top,
+                "Tuning and audio should share a row.");
+            CheckLayoutBounds(radioSections, "radio", 800);
+            radio.Size = new Size(560, 500);
             Application.DoEvents();
             var volume = Field<TrackBar>(form, "trackVolume");
             var squelch = Field<TrackBar>(form, "trackSquelch");

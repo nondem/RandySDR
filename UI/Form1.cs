@@ -167,6 +167,8 @@ namespace RandySDR
             chkSwapIQ.Enabled = deviceOpen;
             chkInvertDemod.Enabled = deviceOpen;
             cmbDevices.Enabled = !deviceOpen && !_deviceOpening;
+            _receiverStopped = false;
+            UpdateWorkspaceStatus();
             if (_chkLinkSquelch != null) ApplyLinkedSquelch();
         }
 

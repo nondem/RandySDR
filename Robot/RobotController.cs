@@ -13,7 +13,9 @@ namespace RandySDR
         private readonly Func<string, CancellationToken, Task<string>> _transcribe;
         private readonly ClipRecorder _recorder;
         private readonly BlockingCollection<ClipResult> _analysisQueue = new(new ConcurrentQueue<ClipResult>(), 500);
-        private readonly BlockingCollection<AiJob> _aiQueue = new(new ConcurrentQueue<AiJob>(), 200);
+        private readonly AutoResetEvent _aiReady = new(false);
+        private readonly object _aiSchedulingGate = new();
+        private long _inFlightAiId;
         private readonly Thread _analysisThread, _aiThread;
         private readonly CancellationTokenSource _cts = new();
         private ReceiverPipeline? _pipeline;
@@ -30,7 +32,7 @@ namespace RandySDR
         public OllamaClient Ollama { get; }
         public ClipRecorder Recorder => _recorder;
         public string AiStatus { get; private set; } = "";
-        public int AiBacklog => _aiQueue.Count;
+        public int AiBacklog => Store.PendingAiCount();
         public long LostAnalysisClips => Interlocked.Read(ref _lostAnalysisClips);
         public bool ScreenerEnabled { get; set; }
 
@@ -127,7 +129,7 @@ namespace RandySDR
             if (ScreenerEnabled && seconds == null)
                 Logger.LogWarn("ScreenerBot", "Invalid screening duration; continuing without screening",
                     $"Duration: {Config.ScreenerSeconds}; expected 4 to 30 seconds");
-            _recorder.Begin(new ClipInfo(Interlocked.Increment(ref _lockCounter), hz, _modeProvider(), db), seconds);
+            _recorder.Begin(new ClipInfo(Interlocked.Increment(ref _lockCounter), hz, _modeProvider(), db, _stepHz()), seconds);
         }
 
         private void OnSignalReleased(double hz) => _recorder.End("released");
@@ -137,7 +139,7 @@ namespace RandySDR
 
         public bool EarlySkipDue =>
             (Config.EarlySkip && _recorder.IsRecording
-            && _recorder.LockAgeSeconds > Config.EarlySkipSeconds && _recorder.LockOpenSeconds < 0.2)
+            && _recorder.SquelchInactiveFor(Config.EarlySkipSeconds))
             || (Config.SpeechEarlySkip && _recorder.SpeechSkipDue);
 
         // ---------- lockouts ----------
@@ -223,8 +225,9 @@ namespace RandySDR
         public void DeleteClip(long clipId)
         {
             var c = Store.GetClip(clipId);
-            if (c == null) return;
-            if (File.Exists(c.Path)) File.Delete(c.Path);
+            if (c == null || c.Deleted) return;
+            try { File.Delete(c.Path); }
+            catch (DirectoryNotFoundException) { }
             Store.MarkDeleted(clipId);
             Changed?.Invoke();
         }
@@ -233,17 +236,18 @@ namespace RandySDR
         {
             var c = Store.GetClip(clipId);
             if (c == null || c.Deleted || !File.Exists(c.Path)) return;
-            QueueAi(new AiJob(c.Id, c.Path, c.Hz, c.Mode, c.Key));
+            QueueAi(c.Id);
             Changed?.Invoke();
         }
 
-        private bool QueueAi(AiJob job)
+        private void QueueAi(long clipId)
         {
-            Store.SetStatus(job.ClipId, "ai-queued");
-            if (_aiQueue.TryAdd(job)) return true;
-            Store.SetStatus(job.ClipId, "ai-queue-full");
-            Logger.LogWarn("RobotController", "AI queue full; clip not queued", $"Clip ID: {job.ClipId}");
-            return false;
+            lock (_aiSchedulingGate)
+            {
+                if (_inFlightAiId == clipId) return;
+                Store.QueueAi(clipId);
+            }
+            _aiReady.Set();
         }
 
         // ---------- workers ----------
@@ -253,7 +257,7 @@ namespace RandySDR
             try
             {
                 Logger.LogInfo("RobotController", "Analysis loop started");
-                foreach (var r in _analysisQueue.GetConsumingEnumerable(_cts.Token))
+                foreach (var r in _analysisQueue.GetConsumingEnumerable())
                 {
                     try 
                     { 
@@ -266,15 +270,12 @@ namespace RandySDR
                     }
                 }
             }
-            catch (OperationCanceledException) 
-            { 
-                Logger.LogInfo("RobotController", "Analysis loop stopped");
-            }
+            finally { Logger.LogInfo("RobotController", "Analysis loop stopped"); }
         }
 
         private void ProcessClip(ClipResult r)
         {
-            long key = LockoutPolicy.ChannelKey(r.Info.Hz, _stepHz());
+            long key = LockoutPolicy.ChannelKey(r.Info.Hz, r.Info.ScanStepHz ?? _stepHz());
             var options = new ClipAnalyzerOptions(Config.TriageMinSpeechSeconds, Config.TriageMinSpeechRatio, Config.TriageMaxCarrierRatio);
             
             Logger.LogDebug("ClipAnalyzer", $"Starting analysis for {Path.GetFileName(r.Path)}", 
@@ -282,7 +283,7 @@ namespace RandySDR
             
             ClipMetrics? m = r.Deleted ? null : ClipAnalyzer.AnalyzeFile(r.Path, options);
             bool screened = r.EndReason.StartsWith("screened-", StringComparison.Ordinal);
-            bool transcribe = m != null && Config.Transcribe && !screened;
+            bool transcribe = m != null && Config.Transcribe;
             long id = Store.InsertClip(r, m, key, transcribe);
 
             if (m != null)
@@ -315,14 +316,12 @@ namespace RandySDR
             {
                 Logger.LogInfo("ScreenerBot", $"Filtered {r.Info.Hz / 1e6:F4} MHz", r.EndReason);
             }
-            else if (transcribe)
+            if (transcribe)
             {
-                if (QueueAi(new AiJob(id, r.Path, r.Info.Hz, r.Info.Mode, key)))
-                {
-                    Logger.LogInfo("RobotController", $"Queued for transcription", $"Clip ID: {id}, Class: {m?.Class}");
-                }
+                _aiReady.Set();
+                Logger.LogInfo("RobotController", $"Queued for transcription", $"Clip ID: {id}, Class: {m?.Class}");
             }
-            else
+            else if (!screened)
             {
                 if (voiceish && !Config.Transcribe) Store.SetStatus(id, "transcription-disabled");
                 if (m != null && m.Class != ClipClass.Voice)
@@ -340,20 +339,48 @@ namespace RandySDR
             try
             {
                 Logger.LogInfo("RobotController", "AI loop started");
-                foreach (var job in _aiQueue.GetConsumingEnumerable(_cts.Token))
+                while (!_cts.IsCancellationRequested)
                 {
-                    try 
-                    { 
-                        RunAi(job, _cts.Token).GetAwaiter().GetResult(); 
-                    }
-                    catch (OperationCanceledException) when (_cts.IsCancellationRequested) { throw; }
-                    catch (Exception ex)
+                    try
                     {
-                        AiStatus = "AI error: " + ex.Message;
-                        Store.SetStatus(job.ClipId, "ai-failed");
-                        Logger.LogError("RobotController", $"AI processing failed", $"Clip ID: {job.ClipId}: {ex.Message}");
+                        (ClipRow Clip, int Attempts)? pending;
+                        lock (_aiSchedulingGate)
+                        {
+                            pending = Store.NextAiClip(DateTime.UtcNow);
+                            _inFlightAiId = pending?.Clip.Id ?? 0;
+                        }
+                        if (pending == null)
+                        {
+                            WaitHandle.WaitAny(new[] { _aiReady, _cts.Token.WaitHandle }, TimeSpan.FromSeconds(5));
+                            continue;
+                        }
+                        var (clip, attempts) = pending.Value;
+                        var job = new AiJob(clip.Id, clip.Path, clip.Hz, clip.Mode, clip.Key);
+                        try
+                        {
+                            RunAi(job, _cts.Token).GetAwaiter().GetResult();
+                        }
+                        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { throw; }
+                        catch (Exception ex)
+                        {
+                            AiStatus = "AI error: " + ex.Message;
+                            Store.ScheduleAiRetry(job.ClipId, attempts,
+                                ex is FileNotFoundException or DirectoryNotFoundException ? "audio-unavailable" : "ai-failed", DateTime.UtcNow);
+                            Logger.LogError("RobotController", "AI processing failed", $"Clip ID: {job.ClipId}: {ex.Message}");
+                        }
+                        finally
+                        {
+                            lock (_aiSchedulingGate) _inFlightAiId = 0;
+                        }
+                        Changed?.Invoke();
                     }
-                    Changed?.Invoke();
+                    catch (Microsoft.Data.Sqlite.SqliteException ex)
+                    {
+                        AiStatus = "AI database error: " + ex.Message;
+                        Logger.LogError("RobotController", "AI queue database error", ex.Message);
+                        Changed?.Invoke();
+                        _cts.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                    }
                 }
             }
             catch (OperationCanceledException) 
@@ -365,19 +392,20 @@ namespace RandySDR
         private async Task RunAi(AiJob job, CancellationToken ct)
         {
             var clipInfo = Store.GetClip(job.ClipId);
-            if (clipInfo is null || clipInfo.Deleted || !File.Exists(job.Path))
+            if (clipInfo is null || clipInfo.Deleted)
             {
-                if (clipInfo is { Deleted: false }) Store.SetStatus(job.ClipId, "audio-unavailable");
                 Logger.LogWarn("RobotController", "AI job skipped; clip not available", 
                     $"Clip ID: {job.ClipId}, Exists: {File.Exists(job.Path)}");
                 return;
             }
+            if (!File.Exists(job.Path)) throw new FileNotFoundException("Clip audio is unavailable.", job.Path);
 
             var fileName = Path.GetFileName(job.Path);
             Logger.LogInfo("WhisperTranscriber", $"Starting transcription", $"{fileName} ({job.Hz / 1e6:F3} MHz)");
             
             string text = await _transcribe(job.Path, ct);
             AiStatus = Whisper.Status;
+            if (Store.GetClip(job.ClipId) is not { Deleted: false }) return;
             Store.SetTranscript(job.ClipId, text);
 
             if (text.Length == 0)
@@ -455,8 +483,8 @@ namespace RandySDR
             _recorder.End("shutdown");
             _recorder.Dispose();
             _analysisQueue.CompleteAdding();
-            _aiQueue.CompleteAdding();
             _cts.Cancel();
+            _aiReady.Set();
             bool analysisStopped = _analysisThread.Join(3000);
             bool aiStopped = _aiThread.Join(3000);
             void ReleaseResources()
@@ -466,7 +494,7 @@ namespace RandySDR
                 Logger.Dispose();
                 Store.Dispose();
                 _analysisQueue.Dispose();
-                _aiQueue.Dispose();
+                _aiReady.Dispose();
                 _cts.Dispose();
             }
             if (analysisStopped && aiStopped) ReleaseResources();

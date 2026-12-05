@@ -26,7 +26,7 @@ namespace RandySDR
             layout.Controls.Add(new Label
             {
                 AutoSize = true, MaximumSize = new Size(480, 0),
-                Text = "ScreenerBot works only during robot scans with Record signals enabled. Changes apply at the next lock."
+                Text = "ScreenerBot works only during robot scans with Record signals enabled. Rejected audio is discarded. Changes apply at the next lock."
             });
             var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
             row.Controls.Add(new Label { Text = "Minimum open-audio screening time (seconds):", AutoSize = true, Margin = new Padding(0, 7, 5, 0) });
@@ -35,7 +35,7 @@ namespace RandySDR
             layout.Controls.Add(new Label
             {
                 AutoSize = true, MaximumSize = new Size(480, 0),
-                Text = $"Filtered clips marked Wrong: {corrections}. Corrections do not automatically change screening."
+                Text = $"Previously retained filtered clips marked Wrong: {corrections}. New filtered clips are discarded and cannot be reviewed."
             });
             var suggest = new Button { Text = "Suggest safer duration", AutoSize = true, Enabled = corrections > 0 };
             suggest.Click += (_, _) =>

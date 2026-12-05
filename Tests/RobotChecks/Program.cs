@@ -64,14 +64,17 @@ internal static class Program
     {
         AnalyzerChecks();
         PolicyChecks();
+        BandStepCaptureChecks();
         StoreChecks();
         MigrationPipelineChecks();
         IncomingTranscriptionChecks();
+        DurableAiChecks();
         ExistingClipStatusChecks();
         ParseChecks();
         RecorderChecks();
         SpeechSkipChecks();
         SpeechSkipRecorderChecks();
+        SquelchInactivityChecks();
         ScreenerChecks();
         ScreenerPipelineChecks();
         SettingsChecks();
@@ -86,6 +89,43 @@ internal static class Program
         }
         Console.WriteLine(_failures == 0 ? "ALL PASSED" : $"{_failures} FAILED");
         return _failures == 0 ? 0 : 1;
+    }
+
+    private static void BandStepCaptureChecks()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "RandySDR-band-step-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        try
+        {
+            double step = 1_250;
+            using var pipeline = new ReceiverPipeline(2_400_000);
+            using (var controller = new RobotController(
+                new RobotConfig { ClipFolder = dir, RecordClips = true, MinFreeGb = 0 },
+                new RobotStore(Path.Combine(dir, "robot.db")), () => step))
+            {
+                controller.AttachPipeline(pipeline);
+                const double hz = 136_001_250;
+                typeof(RobotController).GetMethod("OnSignalLocked", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(controller, new object[] { hz, 10d });
+                controller.Recorder.Drain();
+                var info = (ClipInfo)typeof(ClipRecorder).GetField("_info", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .GetValue(controller.Recorder)!;
+                Feed(controller.Recorder, Tone(1000, 1), true);
+                step = 25_000;
+                controller.Recorder.End("released");
+                controller.Recorder.Drain();
+                SpinWait.SpinUntil(() => controller.Store.RecentClips(10).Any(c => c.LockId == info.LockId), TimeSpan.FromSeconds(10));
+                var row = controller.Store.RecentClips(10).SingleOrDefault(c => c.LockId == info.LockId);
+                Check(info.ScanStepHz == 1_250 && row != null && row.Key == LockoutPolicy.ChannelKey(hz, 1_250)
+                    && row.Key != LockoutPolicy.ChannelKey(hz, step),
+                    "deferred robot analysis uses the scan step captured at lock, not the next band's step");
+            }
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            Directory.Delete(dir, true);
+        }
     }
 
     private static void IncomingTranscriptionChecks()
@@ -166,7 +206,7 @@ internal static class Program
                     "failed transcription is visible and does not count as junk");
 
                 var briefSpeech = new float[Sr * 2];
-                SpeechLike(0.4).CopyTo(briefSpeech, (int)(ClipRecorder.LockTrimSec * Sr));
+                SpeechLike(0.4).CopyTo(briefSpeech, 0);
                 responses.Enqueue(() => Task.FromResult("brief speech"));
                 Record(110, briefSpeech);
                 Check(WaitFor(110, "transcribed") is { Class: "UNCERTAIN", SpeechSec: < 0.3, Transcript: "brief speech", Status: "transcribed" },
@@ -183,6 +223,27 @@ internal static class Program
                     "manual re-run remains available when transcription is disabled");
 
                 config.Transcribe = true;
+                const double deletedHz = 152_000_000;
+                long deletedKey = LockoutPolicy.ChannelKey(deletedHz, 25_000);
+                var previous = new ClipResult(new ClipInfo(200, deletedHz, "NFM", 10), Path.Combine(dir, "previous.wav"),
+                    DateTime.UtcNow, 3, 3, "released", false);
+                var deletedMetrics = ClipAnalyzer.Analyze(Tone(1000, 3), Sr);
+                store.InsertClip(previous, deletedMetrics, deletedKey);
+                store.InsertClip(previous with { Info = previous.Info with { LockId = 201 } }, deletedMetrics, deletedKey);
+                var deletedPending = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                responses.Enqueue(() => deletedPending.Task);
+                Record(202, Tone(1000, 3), deletedHz);
+                var deletedClip = WaitFor(202, "ai-queued");
+                Check(deletedClip != null, "clip awaiting transcription is available for deletion");
+                if (deletedClip != null) controller.DeleteClip(deletedClip.Id);
+                deletedPending.SetResult("");
+                responses.Enqueue(() => Task.FromResult("next clip"));
+                Record(203, Tone(1000, 3), 153_000_000);
+                Check(WaitFor(203, "transcribed") is { Transcript: "next clip" }
+                    && deletedClip != null && !File.Exists(deletedClip.Path) && store.GetClip(deletedClip.Id)!.Deleted
+                    && !store.HasOpenLockout(deletedKey),
+                    "deleting an in-flight clip removes its audio and skips its late AI result");
+
                 const double junkHz = 151_000_000;
                 long junkKey = LockoutPolicy.ChannelKey(junkHz, 25_000);
                 for (int i = 0; i < 3; i++)
@@ -214,6 +275,94 @@ internal static class Program
                 Check(!retention.HasVoice(1, now.AddDays(-30))
                     && retention.History(1, now.AddDays(-30)).Single().Class == ClipClass.Tone,
                     "user correction overrides transcript-based channel protection");
+            }
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
+    private static void DurableAiChecks()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "RandySDR-durable-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "audio.wav");
+            using (var writer = new WavClipWriter(path, Sr)) writer.Write(Tone(500, 1));
+            string db = Path.Combine(dir, "robot.db");
+            var result = new ClipResult(new ClipInfo(1, 146_520_000, "NFM", 10), path,
+                DateTime.UtcNow, 1, 1, "released", false);
+            long retryId;
+            using (var store = new RobotStore(db))
+            {
+                for (int i = 0; i < 205; i++)
+                {
+                    long id = store.InsertClip(result with { Info = result.Info with { LockId = i } }, null, i, true);
+                    if (i == 0) store.SetStatus(id, "ai-queue-full");
+                }
+                retryId = store.InsertClip(result, null, 300, true);
+                var now = DateTime.UtcNow;
+                store.ScheduleAiRetry(retryId, 0, "ai-failed", now);
+                long dueId = store.InsertClip(result, null, 301, true);
+                store.ScheduleAiRetry(dueId, 1, "ai-failed", now.AddMinutes(-5));
+                Check(store.PendingAiCount() == 207
+                    && store.NextAiClip(now.AddMinutes(3)) is { Clip.Id: > 0 },
+                    "AI backlog is durable and not capped at the old in-memory limit");
+            }
+            int calls = 0;
+            var config = new RobotConfig { ClipFolder = dir, MinFreeGb = 0, Transcribe = true, Classify = false };
+            Func<string, CancellationToken, Task<string>> fake = (_, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                return Task.FromResult("recovered");
+            };
+            var constructor = typeof(RobotController).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null,
+                new[] { typeof(RobotConfig), typeof(RobotStore), typeof(Func<double>), typeof(Func<string, CancellationToken, Task<string>>) }, null)!;
+            var reopened = new RobotStore(db);
+            using (var controller = (RobotController)constructor.Invoke(new object[] { config, reopened, (Func<double>)(() => 25_000), fake }))
+            {
+                Check(SpinWait.SpinUntil(() => Volatile.Read(ref calls) == 206 && reopened.PendingAiCount() == 1, TimeSpan.FromSeconds(20)),
+                    "restart processes queued, overflowed, and due failed jobs");
+                Check(reopened.GetClip(retryId)?.Status == "ai-failed"
+                    && reopened.NextAiClip(DateTime.UtcNow) == null
+                    && reopened.NextAiClip(DateTime.UtcNow.AddMinutes(3))?.Clip.Id == retryId,
+                    "failed jobs retain their retry delay across restart");
+                controller.DeleteClip(retryId);
+                Check(reopened.NextAiClip(DateTime.UtcNow.AddMinutes(3)) == null,
+                    "deleted pending jobs are not retried");
+            }
+
+            string cancelDb = Path.Combine(dir, "cancel.db");
+            string cancelPath = Path.Combine(dir, "cancel.wav");
+            using (var writer = new WavClipWriter(cancelPath, Sr)) writer.Write(Tone(500, 1));
+            long cancelId;
+            using (var store = new RobotStore(cancelDb))
+                cancelId = store.InsertClip(result with { Path = cancelPath }, null, 1, true);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Func<string, CancellationToken, Task<string>> waiting = async (_, ct) =>
+            {
+                started.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return "";
+            };
+            using (var controller = (RobotController)constructor.Invoke(new object[] {
+                config, new RobotStore(cancelDb), (Func<double>)(() => 25_000), waiting }))
+            {
+                Check(started.Task.Wait(TimeSpan.FromSeconds(10)), "in-flight transcription starts before shutdown");
+                controller.Reprocess(cancelId);
+                controller.Reprocess(cancelId);
+            }
+            var afterCancel = new RobotStore(cancelDb);
+            int recoveredCalls = 0;
+            Func<string, CancellationToken, Task<string>> recover = (_, _) =>
+            {
+                Interlocked.Increment(ref recoveredCalls);
+                return Task.FromResult("after restart");
+            };
+            using (var controller = (RobotController)constructor.Invoke(new object[] {
+                config, afterCancel, (Func<double>)(() => 25_000), recover }))
+            {
+                Check(SpinWait.SpinUntil(() => afterCancel.GetClip(cancelId)?.Status == "transcribed", TimeSpan.FromSeconds(10))
+                    && recoveredCalls == 1, "shutdown cancellation preserves one deduplicated job for restart");
             }
         }
         finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
@@ -405,26 +554,31 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
                 var bytes = File.ReadAllBytes(results[0].Path);
                 int dataLen = BitConverter.ToInt32(bytes, 40);
                 Check(bytes.Length == 44 + dataLen && System.Text.Encoding.ASCII.GetString(bytes, 0, 4) == "RIFF", "WAV header valid");
-                Check(results[0].DurationSec is > 2.9 and < 3.4, $"duration trimmed ({results[0].DurationSec:F2}s)");
+                Check(Math.Abs(results[0].DurationSec - 3.5) < 0.001, "initial audio retained");
             }
 
             rec.Begin(new ClipInfo(2, 150_000_000, "NFM", 10));
             Feed(rec, Tone(500, 0.6), true);
             rec.End("released");
             rec.Drain();
-            Check(results.Count == 2 && results[1].Deleted && !File.Exists(results[1].Path), "short clip deleted");
+            Check(results.Count == 2 && !results[1].Deleted && File.Exists(results[1].Path)
+                && Math.Abs(results[1].DurationSec - 0.6) < 0.001, "short clip retained");
 
             rec.Begin(new ClipInfo(3, 155_000_000, "NFM", 10));
             Feed(rec, Tone(500, 2.5), true);
-            Feed(rec, new float[(int)(2.0 * Sr)], false);
+            Feed(rec, SpeechLike(2), false);
             Feed(rec, Tone(500, 2.5), true);
             rec.End("released");
             rec.Drain();
-            Check(results.Count(r => r.Info.LockId == 3 && !r.Deleted) == 2, "squelch gap splits clip");
-            var split = results.Where(r => r.Info.LockId == 3 && !r.Deleted).ToList();
-            Check(split.Count == 2 && split.All(r => r.DurationSec < 2.6), "trailing squelch gap is omitted");
-            Check(split.Count == 2 && split[1].DurationSec > 2.4, "later segment does not repeat retune trim");
-            Check(split.Count == 2 && split[0].Path != split[1].Path && split.All(r => File.Exists(r.Path)), "segments have distinct files");
+            var continuous = results.Single(r => r.Info.LockId == 3);
+            Check(!continuous.Deleted && Math.Abs(continuous.DurationSec - 7) < 0.001
+                && Math.Abs(continuous.OpenSec - 5) < 0.001,
+                "closed-squelch audio is retained without splitting the lock");
+            var closedAudio = File.ReadAllBytes(continuous.Path);
+            Check(closedAudio.Skip(44 + (int)(2.5 * Sr) * 2).Take(Sr * 4).Any(b => b != 0),
+                "speech while squelch is closed is present in the WAV");
+            var firstSamples = File.ReadAllBytes(results[1].Path);
+            Check(BitConverter.ToInt16(firstSamples, 46) != 0, "short clip retains its first audio samples");
 
             rec.Begin(new ClipInfo(4, 146_520_000, "NFM", 10));
             for (int i = 0; i < 5; i++)
@@ -442,12 +596,24 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
             using var limited = new ClipRecorder(() => dir, () => 2, () => 0);
             limited.ClipCompleted += r => { lock (maxResults) maxResults.Add(r); };
             limited.Begin(new ClipInfo(5, 460_000_000, "NFM", 10));
-            Feed(limited, Tone(500, 6), true);
+            Feed(limited, Tone(500, 6.1), true);
             limited.End("released");
             limited.Drain();
-            Check(maxResults.Count == 3 && maxResults.Take(2).All(r => r.EndReason == "max-length")
-                && Math.Abs(maxResults.Sum(r => r.DurationSec) - 5.7) < 0.03,
+            Check(maxResults.Count == 4 && maxResults.Take(3).All(r => r.EndReason == "max-length")
+                && maxResults.Take(3).All(r => Math.Abs(r.DurationSec - 2) < 0.001)
+                && Math.Abs(maxResults.Sum(r => r.DurationSec) - 6.1) < 0.001,
                 "maximum clip length splits long locks without losing audio");
+            Check(maxResults.Select(r => r.Path).Distinct().Count() == 4 && maxResults.All(r => File.Exists(r.Path)),
+                "maximum-length segments have distinct files");
+            limited.Begin(new ClipInfo(6, 460_000_000, "NFM", 10));
+            limited.Enqueue(Tone(500, 2.1), false);
+            limited.End("released");
+            limited.Drain();
+            var boundary = maxResults.Where(r => r.Info.LockId == 6).ToArray();
+            Check(boundary.Length == 2 && boundary[0].DurationSec == 2
+                && Math.Abs(boundary.Sum(r => r.DurationSec) - 2.1) < 0.0001
+                && boundary.All(r => r.OpenSec == 0),
+                "blocks crossing the length limit split exactly without losing closed-squelch samples");
         }
         finally
         {
@@ -495,6 +661,39 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
         finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
     }
 
+    private static void SquelchInactivityChecks()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "RandySDR-inactive-" + Guid.NewGuid());
+        long now = 0;
+        try
+        {
+            using var rec = new ClipRecorder(() => dir, () => 120, () => 0, now: () => now);
+            rec.Begin(new ClipInfo(1, 146_520_000, "NFM", 10));
+            Feed(rec, SpeechLike(2), true);
+            now = 7_000;
+            Feed(rec, new float[Sr * 6], false);
+            rec.Drain();
+            Check(rec.SquelchInactiveFor(4), "closed non-speech can be skipped after earlier open speech");
+            now += 1_000;
+            Check(!rec.SquelchInactiveFor(4), "stalled audio never triggers a squelch skip");
+            Feed(rec, SpeechLike(2), true);
+            now += 5_000;
+            Feed(rec, new float[Sr * 2], false);
+            rec.Drain();
+            Check(!rec.SquelchInactiveFor(4), "a new open block resets the inactive interval and evidence");
+            rec.End("test");
+            rec.Begin(new ClipInfo(2, 146_520_000, "NFM", 10));
+            now += 7_000;
+            Feed(rec, SpeechLike(2), false);
+            Feed(rec, new float[Sr * 6], false);
+            rec.Drain();
+            Check(!rec.SquelchInactiveFor(4), "possible speech behind closed squelch prevents early skip");
+            rec.End("test");
+            rec.Drain();
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
     private static void ScreenerChecks()
         {
             var noise = new ScreenerDetector(Sr, 4);
@@ -524,7 +723,7 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
             interrupted.Add(Tone(1000, 2));
             interrupted.Invalidate();
             interrupted.Add(Tone(1000, 4));
-            Check(interrupted.Reason == null, "squelch interruption protects the lock");
+            Check(interrupted.Reason == null, "invalidated screening remains protected");
         }
 
     private static void ScreenerPipelineChecks()
@@ -546,29 +745,47 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
                 using var controller = (RobotController)constructor.Invoke(new object[] { config, store, (Func<double>)(() => 25_000), transcribe });
                 Check(!controller.ScreenerEnabled, "screener starts disabled");
                 var rec = controller.Recorder;
+                var completed = new System.Collections.Concurrent.ConcurrentBag<long>();
+                rec.ClipCompleted += clip => completed.Add(clip.Info.LockId);
                 rec.Begin(new ClipInfo(301, 146_520_000, "NFM", 10), 4);
-                Feed(rec, Tone(1000, 4.3), true);
+                Feed(rec, Tone(1000, 2), true);
+                rec.Drain();
+                Check(!rec.TryRejectScreened(out _) && rec.IsRecording,
+                    "incomplete screening must not reject the recording");
+                Feed(rec, Tone(1000, 2.3), true);
                 rec.Drain();
                 Check(rec.ScreeningReason == "tone", "recorder publishes screening result");
-                rec.End("screened-tone");
+                var writer = (WavClipWriter)typeof(ClipRecorder).GetField("_writer", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(rec)!;
+                string screenedPath = writer.Path;
+                Check(File.Exists(screenedPath), "screening has a temporary recording to discard");
+                typeof(ClipRecorder).GetField("_audioSubmission", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(rec, 1);
+                Check(!rec.TryRejectScreened(out _) && rec.IsRecording, "screening waits for an in-flight audio submission");
+                typeof(ClipRecorder).GetField("_audioSubmission", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(rec, 0);
+                Check(rec.TryRejectScreened(out string? reason) && reason == "tone", "a settled screening decision rejects the lock");
                 rec.Drain();
-                Check(SpinWait.SpinUntil(() => store.RecentClips(5).Any(c => c.LockId == 301), TimeSpan.FromSeconds(10)),
-                    "screened clip indexed");
-                var clip = store.RecentClips(5).Single(c => c.LockId == 301);
-                Check(clip.Status == "screened-tone" && clip.EndReason == "screened-tone" && File.Exists(clip.Path),
-                    "screened reason and reviewable snippet retained");
-                Check(calls == 0 && !store.History(clip.Key, DateTime.UtcNow.AddMinutes(-5)).Any(),
-                    "screened snippet does not auto-transcribe or create lockout evidence");
-                controller.MarkWrong(clip.Id);
-                Check(store.ScreeningCorrections() == 1 && store.GetClip(clip.Id)?.Class == "VOICE",
-                    "screening correction is recorded and protects the channel");
-                controller.Reprocess(clip.Id);
-                Check(SpinWait.SpinUntil(() => store.GetClip(clip.Id)?.Status == "transcribed", TimeSpan.FromSeconds(10))
-                    && store.GetClip(clip.Id)?.EndReason == "screened-tone", "explicit reprocessing preserves reason");
+                Check(!File.Exists(screenedPath) && !completed.Contains(301),
+                    "screened audio is discarded without producing a clip");
                 rec.Begin(new ClipInfo(302, 146_520_000, "NFM", 10));
                 Feed(rec, Tone(1000, 2), true);
                 rec.Drain();
                 Check(rec.ScreeningReason == null && rec.ScreeningStatus == null, "next normal lock has no stale screening decision");
+                rec.End("released");
+                rec.Drain();
+                Check(SpinWait.SpinUntil(() => store.RecentClips(10).Any(c => c.LockId == 302 && c.Status == "transcribed"),
+                    TimeSpan.FromSeconds(10)) && calls == 1 && !store.RecentClips(10).Any(c => c.LockId == 301),
+                    "only the following normal clip is indexed and transcribed");
+                rec.Begin(new ClipInfo(305, 146_520_000, "NFM", 10), 4);
+                Feed(rec, Tone(1000, 2), true);
+                Feed(rec, Tone(1000, 2.3), false);
+                rec.Drain();
+                Check(rec.ScreeningReason == "tone", "screener handles intermittent closed squelch");
+                Check(rec.TryRejectScreened(out _), "intermittent-squelch tone is rejected");
+                rec.Drain();
+                rec.Begin(new ClipInfo(306, 146_520_000, "NFM", 10), 4);
+                Feed(rec, SpeechLike(2), false);
+                Feed(rec, Tone(1000, 4), true);
+                rec.Drain();
+                Check(rec.ScreeningReason == null, "closed-squelch speech protects the lock");
                 rec.End("released");
                 rec.Drain();
                 rec.Begin(new ClipInfo(303, 146_520_000, "NFM", 10), 4);
@@ -577,6 +794,41 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
                 typeof(ClipRecorder).GetField("_dropped", BindingFlags.Instance | BindingFlags.NonPublic)!
                     .SetValue(rec, rec.DroppedBlocks + 1);
                 Check(rec.ScreeningReason == null, "dropped audio disables screening for the lock");
+                Check(!rec.TryRejectScreened(out _) && rec.IsRecording, "dropped audio prevents rejection");
+                rec.End("released");
+                rec.Drain();
+                const double screenedHz = 152_000_000;
+                long screenedKey = LockoutPolicy.ChannelKey(screenedHz, 25_000);
+                for (int i = 0; i < 3; i++)
+                {
+                    long lockId = 310 + i;
+                    rec.Begin(new ClipInfo(lockId, screenedHz, "NFM", 10), 4);
+                    Feed(rec, Tone(1000, 4.3), true);
+                    rec.Drain();
+                    Check(rec.ScreeningReason == "tone", "repeated tone reaches a screening decision");
+                    Check(rec.TryRejectScreened(out _), "repeated tone is rejected");
+                    rec.Drain();
+                    Check(!completed.Contains(lockId) && !store.RecentClips(20).Any(c => c.LockId == lockId),
+                        "screened clips are not indexed or queued");
+                }
+                Check(!store.HasOpenLockout(screenedKey)
+                    && !store.History(screenedKey, DateTime.UtcNow.AddMinutes(-5)).Any(),
+                    "screened no-speech clips do not become automatic lockout evidence");
+                rec.Begin(new ClipInfo(320, screenedHz, "NFM", 10), 4);
+                Feed(rec, Tone(1000, 4.3), true);
+                rec.Drain();
+                writer = (WavClipWriter)typeof(ClipRecorder).GetField("_writer", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(rec)!;
+                using (var locked = new FileStream(writer.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    Check(rec.TryRejectScreened(out _), "locked screened recording is rejected");
+                    rec.Drain();
+                    Check(rec.DiscardError?.Contains(writer.Path) == true && !completed.Contains(320),
+                        "discard failures report the path without submitting the screened clip");
+                }
+                rec.Begin(new ClipInfo(321, screenedHz, "NFM", 10));
+                rec.Drain();
+                Check(rec.DiscardError?.Contains(writer.Path) == true,
+                    "a new recording does not hide an earlier discard failure");
                 rec.End("released");
                 rec.Drain();
                 using var limited = new ClipRecorder(() => dir, () => 2, () => 0);

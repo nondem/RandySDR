@@ -1,6 +1,6 @@
 namespace RandySDR
 {
-    /// <summary>Conservative per-lock screening of consecutive open-squelch audio.</summary>
+    /// <summary>Conservative per-lock screening of consecutive pre-squelch audio.</summary>
     public sealed class ScreenerDetector
     {
         private readonly int _sampleRate;
@@ -65,5 +65,6 @@ namespace RandySDR
         }
 
         public void Invalidate() => _protected = true;
+
     }
 }

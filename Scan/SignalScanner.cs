@@ -19,6 +19,10 @@ namespace RandySDR
         private const double MinAutoDb = 3;
         private const double MaxAutoDb = 40;
         private const int StartupSettleMs = 1000;
+        private const int BandSettleMs = 1000;
+        private const int SkipRecheckMs = 30_000;
+        private const int StreamTimeoutMs = 5_000;
+        private const int MaxStreamRecoveries = 3;
         /// <summary>Sigma multiplier for automatic threshold calculation. Higher = more robust to noise spikes, lower = more sensitive.</summary>
         private const double AutoSigmas = 4;
         /// <summary>Minimum margin above median noise for automatic threshold.</summary>
@@ -39,7 +43,7 @@ namespace RandySDR
         private long? _startupStartedMs;
         private int? _startupBufferCount;
 
-        private sealed record Hop(double CenterHz, int[] Channels);
+        private sealed record Hop(double CenterHz, int[] Channels, int RangeIndex);
 
         private enum Phase { Off, SettlingHop, SettlingLock, Locked }
 
@@ -47,6 +51,10 @@ namespace RandySDR
         private List<Hop> _hops = new();
         private double[] _channelHz = Array.Empty<double>();
         private bool[] _armed = Array.Empty<bool>();
+        private long[] _retryAfterMs = Array.Empty<long>();
+        private long _lastBufferProgressMs;
+        private int _lastProgressBuffers;
+        private int _streamRecoveries;
         private int _hopIndex;
         private int _tuneBuffers;
         private long _tuneTimeMs;
@@ -54,11 +62,17 @@ namespace RandySDR
         private int _lockedChannel = -1;
         private long _lockStartMs;
         private long _lastPresentMs;
-        private double[] _usedStep = Array.Empty<double>();
+        private IReadOnlyList<ScanRange>? _ranges;
+        private int _currentRange = -1;
+        private bool _bandSettling;
 
         public ScanState State => _phase == Phase.Off ? ScanState.Idle
             : (_phase == Phase.Locked || _phase == Phase.SettlingLock) ? ScanState.Locked : ScanState.Scanning;
         public bool IsStartupSettling => _phase != Phase.Off && _startupSettling;
+        public bool IsBandSettling => _phase != Phase.Off && _bandSettling;
+        public ScanRange? CurrentRange => _ranges != null && _currentRange >= 0 ? _ranges[_currentRange] : null;
+        public double CurrentStepHz => CurrentRange?.StepKHz * 1000 ?? _s.StepKHz * 1000;
+        public int LockedChannelIndex => _lockedChannel;
 
         /// <summary>Strength (dB above floor) per channel from the latest measurement; NaN if not yet measured.</summary>
         public double[] Strength { get; private set; } = Array.Empty<double>();
@@ -83,6 +97,8 @@ namespace RandySDR
         public event Action? Updated;
         /// <summary>A settled hop has a quiet centre; the value is the demodulator's in-channel level in dBFS.</summary>
         public event Action<float>? QuietChannelMeasured;
+        public event Action<string, bool>? StreamProblem;
+        public event Action<ScanRange>? RangeChanged;
 
         public SignalScanner(ScanSettings settings, Action<uint> tune, Func<ReceiverPipeline?> pipeline, Func<int> sampleRate)
             : this(settings, tune, pipeline, sampleRate, null)
@@ -99,7 +115,7 @@ namespace RandySDR
             _now = now ?? (() => _clock.ElapsedMilliseconds);
         }
 
-        public bool Start(out string error)
+        public bool Start(out string error, IReadOnlyList<ScanRange>? ranges = null)
         {
             error = "";
             var pipeline = _pipeline();
@@ -110,23 +126,22 @@ namespace RandySDR
             }
             
             // Pre-calculate values to avoid repeated computation
-            double startMHz = _s.StartMHz;
-            double stopMHz = _s.StopMHz;
-            double stepKHz = _s.StepKHz;
-            
-            if (stopMHz <= startMHz || stepKHz <= 0)
+            var planRanges = ranges?.ToArray() ?? new[] { new ScanRange(_s.PresetName, _s.StartMHz, _s.StopMHz, _s.StepKHz, _s.UseCbChannels) };
+            if (planRanges.Length == 0 || planRanges.Any(r => !double.IsFinite(r.StartMHz) || !double.IsFinite(r.StopMHz)
+                || !double.IsFinite(r.StepKHz) || r.StopMHz <= r.StartMHz || r.StepKHz <= 0))
             {
                 error = "Stop frequency must be above start, and step must be positive.";
                 return false;
             }
             
-            if (_s.UseCbChannels && (_s.StartMHz != CbChannels.StartHz / 1e6 || _s.StopMHz != CbChannels.StopHz / 1e6 || _s.StepKHz != 10))
+            if (planRanges.Any(r => r.UseCbChannels && (r.StartMHz != CbChannels.StartHz / 1e6 || r.StopMHz != CbChannels.StopHz / 1e6 || r.StepKHz != 10)))
             {
                 error = "The CB channel plan requires 26.065–28.305 MHz and a 10 kHz step. Select the CB preset again.";
                 return false;
             }
 
             bool starting = _phase == Phase.Off;
+            _ranges = planRanges;
             BuildPlan();
             _hopThresholdDb = Enumerable.Repeat(double.NaN, _hops.Count).ToArray();
             if (_channelHz.Length == 0)
@@ -137,7 +152,12 @@ namespace RandySDR
 
             SweepCount = 0;
             _hopIndex = 0;
+            _currentRange = -1;
+            _bandSettling = false;
             _lockedChannel = -1;
+            _lastBufferProgressMs = _now();
+            _lastProgressBuffers = pipeline.BuffersProcessed;
+            _streamRecoveries = 0;
             if (starting)
             {
                 _startupSettling = true;
@@ -154,6 +174,7 @@ namespace RandySDR
             _startupSettling = false;
             _startupStartedMs = null;
             _startupBufferCount = null;
+            _bandSettling = false;
             _lockedChannel = -1;
             Updated?.Invoke();
         }
@@ -166,64 +187,96 @@ namespace RandySDR
             double hz = _channelHz[ch];
             // Neighbouring grid points on fine rasters see the same carrier; disarm them too.
             for (int i = 0; i < _channelHz.Length; i++)
-                if (_s.UseCbChannels ? i == ch : Math.Abs(_channelHz[i] - hz) <= 12_500) _armed[i] = false;
+                if (CurrentRange?.UseCbChannels == true ? i == ch : Math.Abs(_channelHz[i] - hz) <= 12_500) _armed[i] = false;
             _lockedChannel = -1;
             SignalReleased?.Invoke(hz);
             BeginHop(); // re-measure the same hop: other channels in it may also be active
         }
 
+        /// <summary>Temporarily skip an automatically screened channel, then revisit it even if its carrier remains.</summary>
+        public void ResumeAfterAutomaticSkip()
+        {
+            if (_phase != Phase.Locked && _phase != Phase.SettlingLock) return;
+            int ch = _lockedChannel;
+            double hz = _channelHz[ch];
+            long retryAt = _now() + SkipRecheckMs;
+            for (int i = 0; i < _channelHz.Length; i++)
+                if (CurrentRange?.UseCbChannels == true ? i == ch : Math.Abs(_channelHz[i] - hz) < 6_250)
+                    _retryAfterMs[i] = retryAt;
+            _lockedChannel = -1;
+            SignalReleased?.Invoke(hz);
+            BeginHop();
+        }
+
         private void BuildPlan()
         {
-            double stepHz = _s.StepKHz * 1000;
-            double startHz = _s.StartMHz * 1e6;
-            int n = (int)Math.Floor((_s.StopMHz * 1e6 - startHz) / stepHz + 1e-6) + 1;
-            _channelHz = _s.UseCbChannels
-                ? CbChannels.FrequenciesHz.Select(hz => (double)hz).ToArray()
-                : Enumerable.Range(0, n).Select(i => startHz + i * stepHz).ToArray();
-            if (_s.PresetName == ScanSettings.LawEnforcementVhfPresetName
-                && _s.StartMHz == 136 && _s.StopMHz == 174 && _s.StepKHz == 1.25 && !_s.UseCbChannels)
-            {
-                _channelHz = _channelHz.Where(hz => hz < WeatherExclusionStartHz || hz > WeatherExclusionEndHz).ToArray();
-            }
-            n = _channelHz.Length;
-            _armed = Enumerable.Repeat(true, n).ToArray();
-            Strength = Enumerable.Repeat(double.NaN, n).ToArray();
-            _usedStep = new[] { stepHz };
-            _autoThresholdDb = double.NaN;
-
+            _ranges ??= new[] { new ScanRange(_s.PresetName, _s.StartMHz, _s.StopMHz, _s.StepKHz, _s.UseCbChannels) };
+            var channels = new List<double>();
             double usable = _sampleRate() * MinUsableFraction;
             _hops = new List<Hop>();
-
-            if (_s.Method == ScanMethod.TuneEachChannel || stepHz > usable)
+            for (int rangeIndex = 0; rangeIndex < _ranges.Count; rangeIndex++)
             {
-                double off = Math.Min(DcOffsetHz, _sampleRate() / 4.0);
-                if (_s.Method == ScanMethod.WidebandFft) off = 0;
-                for (int i = 0; i < n; i++)
-                    _hops.Add(new Hop(_channelHz[i] + off, new[] { i }));
-                return;
-            }
+                var range = _ranges[rangeIndex];
+                double stepHz = range.StepKHz * 1000;
+                double startHz = range.StartMHz * 1e6;
+                int n = (int)Math.Floor((range.StopMHz * 1e6 - startHz) / stepHz + 1e-6) + 1;
+                var rangeChannels = range.UseCbChannels
+                    ? CbChannels.FrequenciesHz.Select(hz => (double)hz).ToArray()
+                    : Enumerable.Range(0, n).Select(i => startHz + i * stepHz).ToArray();
+                if (range.PresetName == ScanSettings.LawEnforcementVhfPresetName
+                    && range.StartMHz == 136 && range.StopMHz == 174 && range.StepKHz == 1.25 && !range.UseCbChannels)
+                    rangeChannels = rangeChannels.Where(hz => hz < WeatherExclusionStartHz || hz > WeatherExclusionEndHz).ToArray();
+                int offset = channels.Count;
+                channels.AddRange(rangeChannels);
+                n = rangeChannels.Length;
+                if (_s.Method == ScanMethod.TuneEachChannel || stepHz > usable)
+                {
+                    double off = Math.Min(DcOffsetHz, _sampleRate() / 4.0);
+                    if (_s.Method == ScanMethod.WidebandFft) off = 0;
+                    for (int i = 0; i < n; i++)
+                        _hops.Add(new Hop(rangeChannels[i] + off, new[] { offset + i }, rangeIndex));
+                    continue;
+                }
 
-            int idx = 0;
-            // Pre-calculate values to avoid repeated computation
-            double halfStep = stepHz / 2;
-            double usableHalf = usable / 2;
-            double stepHalf = stepHz / 2;
-            
-            while (idx < n)
-            {
-                double center = _channelHz[idx] - halfStep + usableHalf;
-                var list = new List<int>();
-                for (int j = idx; j < n && Math.Abs(_channelHz[j] - center) <= usableHalf - stepHalf + 1; j++)
-                    list.Add(j);
-                if (list.Count == 0) list.Add(idx);
-                _hops.Add(new Hop(center, list.ToArray()));
-                idx += list.Count;
+                int idx = 0;
+                double halfStep = stepHz / 2;
+                double usableHalf = usable / 2;
+                while (idx < n)
+                {
+                    double center = rangeChannels[idx] - halfStep + usableHalf;
+                    var list = new List<int>();
+                    for (int j = idx; j < n && Math.Abs(rangeChannels[j] - center) <= usableHalf - halfStep + 1; j++)
+                        list.Add(offset + j);
+                    if (list.Count == 0) list.Add(offset + idx);
+                    _hops.Add(new Hop(center, list.ToArray(), rangeIndex));
+                    idx += list.Count;
+                }
             }
+            var order = Enumerable.Range(0, channels.Count).OrderBy(i => channels[i]).ToArray();
+            var map = new int[order.Length];
+            for (int i = 0; i < order.Length; i++) map[order[i]] = i;
+            _channelHz = order.Select(i => channels[i]).ToArray();
+            _hops = _hops.Select(h => h with { Channels = h.Channels.Select(i => map[i]).ToArray() }).ToList();
+            _armed = Enumerable.Repeat(true, order.Length).ToArray();
+            _retryAfterMs = new long[order.Length];
+            Strength = Enumerable.Repeat(double.NaN, order.Length).ToArray();
+            _autoThresholdDb = double.NaN;
         }
 
         private void BeginHop()
         {
             var hop = _hops[_hopIndex];
+            if (hop.RangeIndex != _currentRange)
+            {
+                _bandSettling = _currentRange >= 0 && _ranges!.Count > 1;
+                _currentRange = hop.RangeIndex;
+                var known = _hops.Select((h, i) => (h, i))
+                    .Where(x => x.h.RangeIndex == _currentRange && !double.IsNaN(_hopThresholdDb[x.i]))
+                    .Select(x => _hopThresholdDb[x.i]).OrderBy(x => x).ToArray();
+                _autoThresholdDb = known.Length == 0 ? double.NaN : known[known.Length / 2];
+                NoiseFloorDb = double.NaN;
+                RangeChanged?.Invoke(_ranges![_currentRange]);
+            }
             CurrentHz = hop.CenterHz;
             IssueTune(hop.CenterHz);
             _phase = Phase.SettlingHop;
@@ -247,6 +300,26 @@ namespace RandySDR
             if (p == null) { Stop(); return; }
 
             long now = _now();
+            if (p.BuffersProcessed != _lastProgressBuffers)
+            {
+                _lastProgressBuffers = p.BuffersProcessed;
+                _lastBufferProgressMs = now;
+                _streamRecoveries = 0;
+            }
+            else if (now - _lastBufferProgressMs >= StreamTimeoutMs)
+            {
+                _lastBufferProgressMs = now;
+                if (_streamRecoveries++ >= MaxStreamRecoveries)
+                {
+                    StreamProblem?.Invoke("Receiver stopped delivering samples; scanning stopped. Check the SDR connection.", true);
+                    if (_phase != Phase.Off) Stop();
+                    return;
+                }
+                p.FlushForRetune(clearAudio: true);
+                IssueTune(CurrentHz);
+                StreamProblem?.Invoke($"Receiver stalled; retrying stream reset ({_streamRecoveries}/{MaxStreamRecoveries}).", false);
+                return;
+            }
             if (_startupSettling)
             {
                 _startupStartedMs ??= now;
@@ -260,12 +333,13 @@ namespace RandySDR
                 _startupSettling = false;
                 Updated?.Invoke();
             }
-            bool settled = p.BuffersProcessed >= _tuneBuffers + 2 && now - _tuneTimeMs >= _s.SettleMs;
+            bool settled = p.BuffersProcessed >= _tuneBuffers + 2
+                && now - _tuneTimeMs >= Math.Max(_s.SettleMs, _bandSettling ? BandSettleMs : 0);
 
             switch (_phase)
             {
                 case Phase.SettlingHop:
-                    if (settled) MeasureHop(p);
+                    if (settled) { _bandSettling = false; MeasureHop(p); }
                     break;
                 case Phase.SettlingLock:
                     if (settled)
@@ -292,11 +366,11 @@ namespace RandySDR
                 return;
 
             var hop = _hops[_hopIndex];
-            double stepHz = _usedStep[0];
+            double stepHz = CurrentStepHz;
             double floor = _meas.NoiseFloorDb(Math.Clamp(stepHz, 25_000, 100_000));
             NoiseFloorDb = floor;
             // Fine grids (e.g. 5 kHz) are narrower than an NFM signal; measure over at least one voice-channel width.
-            double widthHz = _s.UseCbChannels ? 10_000 : Math.Max(stepHz, 12_500);
+            double widthHz = CurrentRange?.UseCbChannels == true ? 10_000 : Math.Max(stepHz, 12_500);
             LearnThreshold(floor, widthHz);
             double threshold = EffectiveThresholdDb;
 
@@ -313,7 +387,6 @@ namespace RandySDR
             var channelHz = _channelHz;
             var armed = _armed;
             var lockouts = _s.LockoutsMHz;
-            var useCbChannels = _s.UseCbChannels;
             
             for (int i = 0; i < hopChannels.Length; i++)
             {
@@ -324,7 +397,7 @@ namespace RandySDR
                 if (db < threshold - HysteresisDb)
                     armed[ch] = true;
 
-                if (db >= threshold && armed[ch] && !IsLockedOut(channelHz[ch]) && db > bestDb)
+                if (db >= threshold && armed[ch] && _now() >= _retryAfterMs[ch] && !IsLockedOut(channelHz[ch]) && db > bestDb)
                 {
                     best = ch;
                     bestDb = db;
@@ -358,7 +431,9 @@ namespace RandySDR
             _hopThresholdDb[_hopIndex] = double.IsNaN(prev) ? t : prev + AutoSmoothing * (t - prev);
 
             // Only recalculate the auto threshold if we have enough data points
-            var known = _hopThresholdDb.Where(v => !double.IsNaN(v)).ToArray();
+            var known = _hops.Select((h, i) => (h, i))
+                .Where(x => x.h.RangeIndex == _currentRange && !double.IsNaN(_hopThresholdDb[x.i]))
+                .Select(x => _hopThresholdDb[x.i]).ToArray();
             if (known.Length > 0)
             {
                 Array.Sort(known);
@@ -383,10 +458,10 @@ namespace RandySDR
             if (iq == null || !_meas.Measure(iq, _sampleRate()))
                 return;
 
-            double stepHz = _usedStep[0];
+            double stepHz = CurrentStepHz;
             double floor = _meas.NoiseFloorDb(Math.Clamp(stepHz, 25_000, 100_000));
             NoiseFloorDb = floor;
-            double widthHz = _s.UseCbChannels ? 10_000 : Math.Max(stepHz, 12_500);
+            double widthHz = CurrentRange?.UseCbChannels == true ? 10_000 : Math.Max(stepHz, 12_500);
             double db = HopMeasurement.ToDb(_meas.CentredChannelPower(widthHz)) - floor;
             LockedStrengthDb = db;
             Strength[_lockedChannel] = db;
@@ -417,7 +492,7 @@ namespace RandySDR
             if (ExtraLockout?.Invoke(hz) == true) return true;
 
             // Pre-calculate the tolerance to avoid repeated computation
-            double tol = Math.Max(_usedStep[0] / 2, 5_000);
+            double tol = Math.Max(CurrentStepHz / 2, 5_000);
             
             // Use a more efficient search for lockouts - cache the lockouts array
             var lockouts = _s.LockoutsMHz;

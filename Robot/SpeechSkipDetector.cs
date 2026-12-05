@@ -33,7 +33,18 @@ namespace RandySDR
             }
         }
 
-        public bool ShouldSkip(double seconds) =>
-            !_speechOrUncertain && _screenedSamples >= Math.Max(6, seconds) * _sampleRate;
+        public bool ShouldSkip(double seconds)
+        {
+            if (_speechOrUncertain || _screenedSamples < Math.Max(6, seconds) * _sampleRate) return false;
+            if (_filled == 0) return true;
+            if (_filled < _sampleRate / 4) return false;
+            var partial = ClipAnalyzer.Analyze(_window[.._filled], _sampleRate);
+            if (partial.Class is ClipClass.Voice or ClipClass.Uncertain || partial.SpeechSec >= 0.3)
+            {
+                _speechOrUncertain = true;
+                return false;
+            }
+            return true;
+        }
     }
 }

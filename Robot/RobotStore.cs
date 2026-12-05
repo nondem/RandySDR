@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS AutoLockouts(
 CREATE TABLE IF NOT EXISTS Decisions(
   Id INTEGER PRIMARY KEY AUTOINCREMENT, TimeUtc TEXT, Action TEXT, Key INTEGER, Detail TEXT);");
                 MigrateClipColumns();
+                Exec("CREATE INDEX IF NOT EXISTS IxClipsAiPending ON Clips(Status, AiRetryUtc) WHERE Deleted=0;");
                 Exec(@"UPDATE Clips SET Status='non-voice'
 WHERE Status='analyzed' AND Class IN ('CARRIER','NOISE','TONE')
   AND Transcript='' AND Category='';");
@@ -74,7 +75,8 @@ WHERE Status='analyzed' AND Class='UNCERTAIN' AND Transcript='' AND Category='';
             {
                 ("RmsDb", "REAL"), ("SpeechRatio", "REAL"), ("ToneRatio", "REAL"),
                 ("MeanFlatness", "REAL"), ("ClassifiedAt", "TEXT"), ("LockoutId", "INTEGER"),
-                ("EndReason", "TEXT NOT NULL DEFAULT ''")
+                ("EndReason", "TEXT NOT NULL DEFAULT ''"),
+                ("AiAttempts", "INTEGER NOT NULL DEFAULT 0"), ("AiRetryUtc", "TEXT")
             })
             {
                 if (columns.Contains(name)) continue;
@@ -120,7 +122,7 @@ VALUES($p,$s,$hz,$m,$l,$k,$d,$c,$sp,$del,$st,$rms,$sr,$tr,$mf,$ca,$lo,$end)",
                     ("$p", c.Path), ("$s", Iso(c.StartUtc)), ("$hz", c.Info.Hz), ("$m", c.Info.Mode), ("$l", c.Info.LockId), ("$k", key),
                     ("$d", c.DurationSec), ("$c", m?.Class.ToString().ToUpperInvariant() ?? "SHORT"), ("$sp", m?.SpeechSec ?? 0),
                     ("$del", c.Deleted ? 1 : 0),
-                    ("$st", c.EndReason.StartsWith("screened-", StringComparison.Ordinal) ? c.EndReason : c.Deleted ? "short" : awaitingAi ? "ai-queued" : m?.Class switch
+                    ("$st", c.Deleted ? "short" : awaitingAi ? "ai-queued" : c.EndReason.StartsWith("screened-", StringComparison.Ordinal) ? c.EndReason : m?.Class switch
                     {
                         ClipClass.Carrier or ClipClass.Noise or ClipClass.Tone => "non-voice",
                         ClipClass.Uncertain => "inconclusive",
@@ -190,6 +192,26 @@ Summary='', Confidence=0, ClassifiedAt=NULL WHERE Id=$i AND Deleted=0", ("$t", t
             Query("SELECT AVG(DurationSec) FROM Clips WHERE Deleted=0 AND StartUtc>=$t", r => r.IsDBNull(0) ? (double?)null : r.GetDouble(0), ("$t", Iso(sinceUtc))).First();
 
         public void SetStatus(long id, string status) => Exec("UPDATE Clips SET Status=$s WHERE Id=$i AND Deleted=0", ("$s", status), ("$i", id));
+        public void QueueAi(long id) =>
+            Exec("UPDATE Clips SET Status='ai-queued', AiAttempts=0, AiRetryUtc=NULL WHERE Id=$i AND Deleted=0", ("$i", id));
+
+        public (ClipRow Clip, int Attempts)? NextAiClip(DateTime nowUtc) =>
+            Query($"SELECT {ClipCols},AiAttempts FROM Clips WHERE Deleted=0 AND "
+                + "(Status IN ('ai-queued','ai-queue-full') OR (Status IN ('ai-failed','audio-unavailable') "
+                + "AND (AiRetryUtc IS NULL OR AiRetryUtc<=$t))) ORDER BY Id LIMIT 1",
+                r => (MapClip(r), r.GetInt32(26)), ("$t", Iso(nowUtc)))
+                .Select(x => ((ClipRow Clip, int Attempts)?)x).FirstOrDefault();
+
+        public int PendingAiCount() =>
+            Query("SELECT COUNT(*) FROM Clips WHERE Deleted=0 AND Status IN ('ai-queued','ai-queue-full','ai-failed','audio-unavailable')",
+                r => r.GetInt32(0)).Single();
+
+        public void ScheduleAiRetry(long id, int attempts, string status, DateTime nowUtc)
+        {
+            double seconds = Math.Min(900, 120 * Math.Pow(2, Math.Clamp(attempts, 0, 3)));
+            Exec("UPDATE Clips SET Status=$s,AiAttempts=AiAttempts+1,AiRetryUtc=$t WHERE Id=$i AND Deleted=0",
+                ("$s", status), ("$t", Iso(nowUtc.AddSeconds(seconds))), ("$i", id));
+        }
         public void SetClass(long id, string cls) => Exec("UPDATE Clips SET Class=$c WHERE Id=$i", ("$c", cls), ("$i", id));
         public void SetStar(long id, bool star) => Exec("UPDATE Clips SET Starred=$v WHERE Id=$i", ("$v", star ? 1 : 0), ("$i", id));
         public void SetWrong(long id, bool wrong) => Exec("UPDATE Clips SET Wrong=$v WHERE Id=$i", ("$v", wrong ? 1 : 0), ("$i", id));
@@ -211,6 +233,9 @@ Summary='', Confidence=0, ClassifiedAt=NULL WHERE Id=$i AND Deleted=0", ("$t", t
 
         public List<ClipRow> RecentClips(int n) =>
             Query($"SELECT {ClipCols} FROM Clips WHERE Deleted=0 ORDER BY Id DESC LIMIT $n", MapClip, ("$n", n));
+
+        public List<long> AllClipIds() =>
+            Query("SELECT Id FROM Clips WHERE Deleted=0 ORDER BY Id", r => r.GetInt64(0));
 
         public ClipRow? GetClip(long id) =>
             Query($"SELECT {ClipCols} FROM Clips WHERE Id=$i", MapClip, ("$i", id)).FirstOrDefault();

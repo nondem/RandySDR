@@ -148,7 +148,7 @@ namespace RandySDR
 
             if (_channelHz.Count > 0)
             {
-                double stepHz = _channelHz.Count > 1 ? _channelHz[1] - _channelHz[0] : 1000;
+                double stepHz = _channelHz.Count > 1 ? Math.Max(1000, _channelHz[1] - _channelHz[0]) : 1000;
                 double axisStart = _channelHz[0] - stepHz / 2;
                 double axisEnd = _channelHz[^1] + stepHz / 2;
                 double axisSpan = axisEnd - axisStart;
@@ -243,7 +243,7 @@ namespace RandySDR
 
         private (int First, int End) ColumnRange(int column, int columns)
         {
-            double step = _channelHz.Count > 1 ? _channelHz[1] - _channelHz[0] : 1000;
+            double step = _channelHz.Count > 1 ? Math.Max(1000, _channelHz[1] - _channelHz[0]) : 1000;
             double start = _channelHz[0] - step / 2;
             double span = _channelHz[^1] + step / 2 - start;
             double lower = start + span * column / columns;

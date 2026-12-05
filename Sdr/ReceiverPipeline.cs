@@ -16,6 +16,7 @@ namespace RandySDR
         private volatile bool _dspRunning;
         private volatile byte[]? _lastIqData;
         private int _buffersProcessed;
+        private readonly object _retuneGate = new();
 
         public ReceiverPipeline(int sampleRateHz)
         {
@@ -66,9 +67,12 @@ namespace RandySDR
         /// </summary>
         public void FlushForRetune(bool clearAudio)
         {
-            _usbBuffer.Flush();
-            _demodulator.RequestReset();
-            if (clearAudio) _audio.ClearBuffered();
+            lock (_retuneGate)
+            {
+                _usbBuffer.Flush();
+                _demodulator.RequestReset();
+                if (clearAudio) _audio.ClearBuffered();
+            }
         }
 
         /// <summary>Replace the demodulator (e.g. after a sample rate change). Returns the new instance so the caller can re-apply settings.</summary>
@@ -114,27 +118,30 @@ namespace RandySDR
         {
             while (_dspRunning)
             {
-                if (!_usbBuffer.TryDequeue(out byte[]? iq) || iq == null)
+                if (!_usbBuffer.TryDequeue(out byte[]? iq, out int generation) || iq == null)
                 {
                     Thread.Sleep(1);
                     continue;
                 }
 
-                _buffersProcessed++;
-                _lastIqData = iq;
-
                 float[]? audio = _demodulator.Demodulate(iq);
-                if (audio is { Length: > 0 })
-                    _audio.AddSamples(audio);
-
-                var tap = _audioTap;
-                if (tap != null)
+                lock (_retuneGate)
                 {
-                    var clean = _demodulator.LastCleanAudio;
-                    if (clean is { Length: > 0 })
+                    if (generation != _usbBuffer.Generation) continue;
+                    _buffersProcessed++;
+                    _lastIqData = iq;
+                    if (audio is { Length: > 0 })
+                        _audio.AddSamples(audio);
+
+                    var tap = _audioTap;
+                    if (tap != null)
                     {
-                        try { tap(clean, _demodulator.LastCleanSquelchOpen); }
-                        catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Audio tap failed: {ex.Message}"); }
+                        var clean = _demodulator.LastCleanAudio;
+                        if (clean is { Length: > 0 })
+                        {
+                            try { tap(clean, _demodulator.LastCleanSquelchOpen); }
+                            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Audio tap failed: {ex.Message}"); }
+                        }
                     }
                 }
             }

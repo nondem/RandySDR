@@ -29,6 +29,7 @@ namespace RandySDR
         public double StepKHz { get; set; } = 200;
         public bool UseCbChannels { get; set; }
         public string? PresetName { get; set; }
+        public List<string> PresetNames { get; set; } = new();
         public ScanMethod Method { get; set; } = ScanMethod.WidebandFft;
         /// <summary>A channel counts as a signal when it is this many dB above the measured noise floor.</summary>
         public int ThresholdDb { get; set; } = 8;

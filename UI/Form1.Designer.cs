@@ -133,7 +133,7 @@
             groupBox1.Size = new Size(976, 70);
             groupBox1.TabIndex = 0;
             groupBox1.TabStop = false;
-            groupBox1.Text = "Device && Control";
+            groupBox1.Text = "Radio";
             // 
             // cmbDevices
             // 

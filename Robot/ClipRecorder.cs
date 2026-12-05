@@ -1,10 +1,10 @@
-// ClipRecorder - turns the pre-squelch audio tap into WAV clips, one per scanner lock (split on long squelch gaps / max length).
+// ClipRecorder - turns the pre-squelch audio tap into WAV clips, split at the maximum length.
 // Enqueue() runs on the DSP thread and only copies into a bounded queue; all file I/O happens on the recorder's own thread.
 using System.Collections.Concurrent;
 
 namespace RandySDR
 {
-    public sealed record ClipInfo(long LockId, double Hz, string Mode, double StrengthDb);
+    public sealed record ClipInfo(long LockId, double Hz, string Mode, double StrengthDb, double? ScanStepHz = null);
 
     public sealed record ClipResult(
         ClipInfo Info, string Path, DateTime StartUtc, double DurationSec, double OpenSec,
@@ -13,9 +13,6 @@ namespace RandySDR
     public sealed class ClipRecorder : IDisposable
     {
         public const int SampleRate = ReceiverPipeline.AudioSampleRate;
-        public const double LockTrimSec = 0.3;      // audio right after a retune is stale/settling
-        public const double SquelchGapSec = 1.5;    // closed-squelch gap that ends a segment
-        public const double MinClipSec = 0.7;       // shorter clips keep metadata only
 
         private enum Kind { Audio, Begin, End, Sync, Quit }
         private sealed record Item(Kind Kind, float[]? Audio = null, bool SquelchOpen = true, ClipInfo? Info = null, string? Reason = null, ManualResetEventSlim? Done = null, double? ScreenerSeconds = null);
@@ -28,15 +25,17 @@ namespace RandySDR
         private readonly Func<double> _minFreeGb;
         private readonly Func<bool> _speechSkipEnabled;
         private readonly Func<double> _speechSkipSeconds;
+        private readonly Func<long> _now;
 
         // Worker-thread state
         private WavClipWriter? _writer;
-        private ClipInfo? _info;          // lock currently being recorded (kept while a segment is between squelch gaps)
+        private ClipInfo? _info;
         private DateTime _segStart;
-        private long _trimLeft, _gapSamples, _openSamples;
+        private long _openSamples;
         private volatile bool _segmentOpen;
-        private readonly List<float[]> _pendingGap = new();
         private SpeechSkipDetector? _speechDetector;
+        private SpeechSkipDetector? _closedSquelchDetector;
+        private bool _lastAudioWasOpen;
         private ScreenerDetector? _screener;
         private volatile ScreeningState? _screening;
         private DateTime _nextDiskRetry;
@@ -44,19 +43,30 @@ namespace RandySDR
         private long _dropped;
         private volatile bool _lockActive;
         private long _lockStartTick;
+        private long _lastOpenTick;
+        private long _lastAudioTick;
         private long _openSamplesLive;
         private long _droppedAtLock;
         private long _currentLockId;
         private long _pendingAudioBlocks;
+        private int _audioSubmission;
         private volatile bool _speechSkipDue;
         private volatile bool _speechSkipEligible;
+        private volatile bool _squelchSkipSafe;
+        private volatile string? _discardError;
 
         public long DroppedBlocks => Interlocked.Read(ref _dropped);
         public bool IsRecording => _lockActive;
         public bool IsWriting => _segmentOpen;
-        public double LockAgeSeconds => _lockActive ? (Environment.TickCount64 - Interlocked.Read(ref _lockStartTick)) / 1000.0 : 0;
+        public double LockAgeSeconds => _lockActive ? (_now() - Interlocked.Read(ref _lockStartTick)) / 1000.0 : 0;
         public double LockOpenSeconds => Interlocked.Read(ref _openSamplesLive) / (double)SampleRate;
+        public bool SquelchInactiveFor(double seconds) =>
+            _lockActive && _squelchSkipSafe && Interlocked.Read(ref _pendingAudioBlocks) == 0
+            && Interlocked.Read(ref _dropped) == Interlocked.Read(ref _droppedAtLock)
+            && _now() - Interlocked.Read(ref _lastAudioTick) < 1000
+            && _now() - Interlocked.Read(ref _lastOpenTick) > seconds * 1000;
         public string? LastError { get; private set; }
+        public string? DiscardError => _discardError;
         public bool SpeechSkipDue => _lockActive && _speechSkipEligible && _speechSkipDue && Interlocked.Read(ref _pendingAudioBlocks) == 0
             && Interlocked.Read(ref _dropped) == Interlocked.Read(ref _droppedAtLock);
         public string? ScreeningStatus => _lockActive && _screening is { } state
@@ -73,13 +83,14 @@ namespace RandySDR
         public event Action<ClipResult>? ClipCompleted;
 
         public ClipRecorder(Func<string> folder, Func<int> maxClipSec, Func<double> minFreeGb,
-            Func<bool>? speechSkipEnabled = null, Func<double>? speechSkipSeconds = null)
+            Func<bool>? speechSkipEnabled = null, Func<double>? speechSkipSeconds = null, Func<long>? now = null)
         {
             _folder = folder;
             _maxClipSec = maxClipSec;
             _minFreeGb = minFreeGb;
             _speechSkipEnabled = speechSkipEnabled ?? (() => false);
             _speechSkipSeconds = speechSkipSeconds ?? (() => 10);
+            _now = now ?? (() => Environment.TickCount64);
             _thread = new Thread(Run) { IsBackground = true, Name = "ClipRecorder" };
             _thread.Start();
         }
@@ -87,12 +98,15 @@ namespace RandySDR
         public void Begin(ClipInfo info, double? screenerSeconds = null)
         {
             _lockActive = true;
-            Interlocked.Exchange(ref _lockStartTick, Environment.TickCount64);
+            Interlocked.Exchange(ref _lockStartTick, _now());
+            Interlocked.Exchange(ref _lastOpenTick, _now());
+            Interlocked.Exchange(ref _lastAudioTick, _now());
             Interlocked.Exchange(ref _openSamplesLive, 0);
             Interlocked.Exchange(ref _droppedAtLock, Interlocked.Read(ref _dropped));
             Interlocked.Exchange(ref _currentLockId, info.LockId);
             _speechSkipEligible = _speechSkipEnabled();
             _speechSkipDue = false;
+            _squelchSkipSafe = false;
             _screening = screenerSeconds.HasValue ? new ScreeningState(info.LockId, "analyzing", null) : null;
             Post(new Item(Kind.Begin, Info: info, ScreenerSeconds: screenerSeconds));
         }
@@ -103,19 +117,49 @@ namespace RandySDR
             Post(new Item(Kind.End, Reason: reason));
         }
 
+        public bool TryRejectScreened(out string? reason)
+        {
+            reason = null;
+            if (ScreeningReason == null || Interlocked.CompareExchange(ref _audioSubmission, 1, 0) != 0)
+                return false;
+            try
+            {
+                reason = ScreeningReason;
+                if (reason == null) return false;
+                End("screened-" + reason);
+                return true;
+            }
+            finally { Volatile.Write(ref _audioSubmission, 0); }
+        }
+
         public void InvalidateSpeechSkip() => _speechSkipEligible = false;
 
         /// <summary>DSP-thread entry point. Never blocks; drops the block (and counts it) when the queue is full.</summary>
         public void Enqueue(float[] block, bool squelchOpen)
         {
             if (!_lockActive) return;
-            if (squelchOpen) Interlocked.Add(ref _openSamplesLive, block.Length);
-            Interlocked.Increment(ref _pendingAudioBlocks);
-            if (!_queue.TryAdd(new Item(Kind.Audio, (float[])block.Clone(), squelchOpen)))
+            if (Interlocked.CompareExchange(ref _audioSubmission, 1, 0) != 0)
             {
-                Interlocked.Decrement(ref _pendingAudioBlocks);
                 Interlocked.Increment(ref _dropped);
+                return;
             }
+            try
+            {
+                if (!_lockActive) return;
+                Interlocked.Exchange(ref _lastAudioTick, _now());
+                if (squelchOpen)
+                {
+                    Interlocked.Add(ref _openSamplesLive, block.Length);
+                    Interlocked.Exchange(ref _lastOpenTick, _now());
+                }
+                Interlocked.Increment(ref _pendingAudioBlocks);
+                if (!_queue.TryAdd(new Item(Kind.Audio, (float[])block.Clone(), squelchOpen)))
+                {
+                    Interlocked.Decrement(ref _pendingAudioBlocks);
+                    Interlocked.Increment(ref _dropped);
+                }
+            }
+            finally { Volatile.Write(ref _audioSubmission, 0); }
         }
 
         /// <summary>Blocks until everything queued so far has been processed (used by tests and shutdown).</summary>
@@ -144,15 +188,17 @@ namespace RandySDR
                             if (_segmentOpen) CloseSegment("new-lock");
                             _info = item.Info;
                             _speechDetector = new SpeechSkipDetector(SampleRate);
+                            _closedSquelchDetector = new SpeechSkipDetector(SampleRate);
+                            _lastAudioWasOpen = false;
                             _screener = item.ScreenerSeconds is double seconds ? new ScreenerDetector(SampleRate, seconds) : null;
                             _nextDiskRetry = DateTime.MinValue;
-                            _trimLeft = (long)(LockTrimSec * SampleRate);
                             OpenSegment();
                             break;
                         case Kind.End:
                             CloseSegment(item.Reason ?? "released");
                             _info = null;
                             _speechDetector = null;
+                            _closedSquelchDetector = null;
                             _screener = null;
                             _speechSkipDue = false;
                             break;
@@ -193,9 +239,7 @@ namespace RandySDR
             string name = $"{DateTime.Now:yyyyMMdd_HHmmss}_{_info.Hz / 1e6:000.0000}_{_info.Mode}_{_info.LockId}_{Guid.NewGuid():N}.wav";
             _writer = new WavClipWriter(Path.Combine(dir, name), SampleRate);
             LastError = null;
-            _gapSamples = 0;
             _openSamples = 0;
-            _pendingGap.Clear();
             _segmentOpen = true;
         }
 
@@ -204,29 +248,29 @@ namespace RandySDR
             if (_info == null) return;
             if (!_segmentOpen)
             {
-                // A segment ended on a squelch gap; start a new one when the squelch opens again.
-                if (!squelchOpen) return;
                 OpenSegment();
                 if (!_segmentOpen) return;
             }
-
-            int start = 0;
-            if (_trimLeft > 0)
-            {
-                int skip = (int)Math.Min(_trimLeft, audio.Length);
-                _trimLeft -= skip;
-                start = skip;
-                if (start >= audio.Length) return;
-            }
-            var data = start == 0 ? audio : audio[start..];
+            var data = audio;
 
             if (_screener != null)
             {
-                if (squelchOpen) _screener.Add(data);
-                else _screener.Invalidate();
+                _screener.Add(data);
                 if (_info.LockId == Interlocked.Read(ref _currentLockId))
                     _screening = new ScreeningState(_info.LockId, _screener.Status, _screener.Reason);
             }
+
+            if (squelchOpen)
+            {
+                if (!_lastAudioWasOpen) _closedSquelchDetector = new SpeechSkipDetector(SampleRate);
+                _squelchSkipSafe = false;
+            }
+            else if (_closedSquelchDetector != null)
+            {
+                _closedSquelchDetector.Add(data);
+                _squelchSkipSafe = _closedSquelchDetector.ShouldSkip(6);
+            }
+            _lastAudioWasOpen = squelchOpen;
 
             if (_speechSkipEligible && _speechSkipEnabled() && _speechDetector != null)
             {
@@ -234,38 +278,30 @@ namespace RandySDR
                 if (_info.LockId == Interlocked.Read(ref _currentLockId))
                     _speechSkipDue = _speechDetector.ShouldSkip(_speechSkipSeconds());
             }
-            if (squelchOpen)
+            int offset = 0;
+            while (offset < data.Length)
             {
-                foreach (var pending in _pendingGap) _writer!.Write(pending);
-                _pendingGap.Clear();
-                _gapSamples = 0;
-                _openSamples += data.Length;
-            }
-            else
-            {
-                _gapSamples += data.Length;
-                if (_gapSamples > SquelchGapSec * SampleRate)
+                if (!_segmentOpen)
                 {
-                    CloseSegment("squelch-gap");
-                    return;
+                    OpenSegment();
+                    if (!_segmentOpen) return;
                 }
-                _pendingGap.Add(data);
-                return;
-            }
-
-            _writer!.Write(data);
-            if (_writer.SampleCount >= (long)_maxClipSec() * SampleRate)
-            {
-                if (_screener != null)
+                long limit = (long)Math.Max(1, _maxClipSec()) * SampleRate;
+                int count = (int)Math.Min(data.Length - offset, limit - _writer!.SampleCount);
+                if (count <= 0) count = data.Length - offset;
+                _writer.Write(offset == 0 && count == data.Length ? data : data[offset..(offset + count)]);
+                if (squelchOpen) _openSamples += count;
+                offset += count;
+                if (_writer.SampleCount >= limit)
                 {
-                    _screener.Invalidate();
-                    if (_info.LockId == Interlocked.Read(ref _currentLockId))
-                        _screening = new ScreeningState(_info.LockId, "continuing: clip length limit reached", null);
+                    if (_screener != null)
+                    {
+                        _screener.Invalidate();
+                        if (_info.LockId == Interlocked.Read(ref _currentLockId))
+                            _screening = new ScreeningState(_info.LockId, "continuing: clip length limit reached", null);
+                    }
+                    CloseSegment("max-length");
                 }
-                var info = _info;
-                CloseSegment("max-length");
-                _info = info;
-                OpenSegment();
             }
         }
 
@@ -273,13 +309,22 @@ namespace RandySDR
         {
             if (!_segmentOpen || _writer == null || _info == null) { _segmentOpen = false; return; }
             _segmentOpen = false;
-            _pendingGap.Clear();
             var w = _writer;
             _writer = null;
+            if (reason.StartsWith("screened-", StringComparison.Ordinal))
+            {
+                try { w.Discard(); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _discardError = $"Could not discard screened recording {w.Path}: {ex.Message}";
+                    System.Diagnostics.Debug.WriteLine(_discardError);
+                }
+                return;
+            }
             long samples = w.SampleCount;
             w.Close();
             double dur = samples / (double)SampleRate;
-            bool deleted = dur < MinClipSec;
+            bool deleted = samples == 0;
             string path = w.Path;
             if (deleted)
             {

@@ -72,7 +72,7 @@ namespace RandySDR
         /// <summary>Rebuilds the Audio group as a table: Volume / Squelch (+Auto) / Signal meter with squelch marker.</summary>
         private void BuildAudioPanel()
         {
-            var table = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, RowCount = 3, Margin = Padding.Empty };
+            var table = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 3, Margin = Padding.Empty };
             table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -93,7 +93,7 @@ namespace RandySDR
                 t.Margin = Padding.Empty;
                 t.AutoSize = false;
                 t.Height = 32;
-                t.MinimumSize = new Size(140, 32);
+                t.MinimumSize = new Size(128, 32);
             }
             progressSignal.Dock = DockStyle.Fill;
             progressSignal.Margin = new Padding(4, 4, 0, 4);

@@ -29,7 +29,7 @@ namespace RandySDR
     /// </summary>
     public class ThreadSafeBuffer : IDisposable
     {
-        private readonly ConcurrentQueue<byte[]> _bufferQueue = new ConcurrentQueue<byte[]>();
+        private readonly ConcurrentQueue<(byte[] Data, int Generation)> _bufferQueue = new();
         private readonly object _queueLock = new object();
         private bool _isRunning = false;
         private Thread? _readThread;
@@ -43,6 +43,7 @@ namespace RandySDR
         public bool IsRunning => _isRunning;
 
         private int _generation;
+        internal int Generation => Volatile.Read(ref _generation);
         private volatile bool _resetDevice;
 
         /// <summary>
@@ -103,7 +104,7 @@ namespace RandySDR
                     int gen = Volatile.Read(ref _generation);
                     int result = rtlsdr_read_sync(_deviceHandle, buffer, buffer.Length, out int n_read);
 
-                    if (gen != Volatile.Read(ref _generation))
+                    if (gen != Volatile.Read(ref _generation) || _resetDevice)
                         continue; // flushed while reading: data predates the retune
 
                     if (result == 0 && n_read > 0)
@@ -116,7 +117,7 @@ namespace RandySDR
                         Array.Copy(buffer, data, n_read);
 
                         // Try to add to queue with backpressure
-                        if (!_bufferQueue.TryEnqueue(data))
+                        if (!_bufferQueue.TryEnqueue((data, gen)))
                         {
                             _totalBuffersDropped++;
                             System.Diagnostics.Debug.WriteLine($"⚠ Queue full, dropped buffer (queue size: {_bufferQueue.Count})");
@@ -170,14 +171,25 @@ namespace RandySDR
         /// </summary>
         public bool TryDequeue(out byte[]? data, int timeoutMs = 0)
         {
+            return TryDequeue(out data, out _, timeoutMs);
+        }
+
+        internal bool TryDequeue(out byte[]? data, out int generation, int timeoutMs = 0)
+        {
+            data = null;
+            generation = 0;
             if (timeoutMs > 0)
             {
                 // Blocking wait with timeout
                 var startTime = DateTime.Now;
                 while (_isRunning)
                 {
-                    if (_bufferQueue.TryDequeue(out data))
+                    if (_bufferQueue.TryDequeue(out var item))
+                    {
+                        data = item.Data;
+                        generation = item.Generation;
                         return true;
+                    }
 
                     if ((DateTime.Now - startTime).TotalMilliseconds >= timeoutMs)
                     {
@@ -191,7 +203,10 @@ namespace RandySDR
             else
             {
                 // Non-blocking
-                return _bufferQueue.TryDequeue(out data);
+                if (!_bufferQueue.TryDequeue(out var item)) return false;
+                data = item.Data;
+                generation = item.Generation;
+                return true;
             }
 
             data = null;

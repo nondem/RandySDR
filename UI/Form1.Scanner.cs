@@ -15,7 +15,8 @@ namespace RandySDR
         private sealed record LogEntry(DateTime Time, double MHz, double Db, string Mode, string Channel);
         private readonly List<LogEntry> _scanLog = new();
 
-        private ComboBox _cmbPreset = null!, _cmbMethod = null!, _cmbHold = null!;
+        private CheckedPresetList _lstPresets = null!;
+        private ComboBox _cmbMethod = null!, _cmbHold = null!;
         private NumericUpDown _numStart = null!, _numStop = null!, _numStep = null!, _numHold = null!, _numSettle = null!;
         private TrackBar _trackThreshold = null!;
         private Label _lblThreshold = null!, _lblScanStatus = null!;
@@ -46,9 +47,10 @@ namespace RandySDR
 
         private void BuildScannerPanel()
         {
-            _cmbPreset = NewCombo(ScanPresets.Select(p => p.Name).ToArray());
-            _cmbPreset.Width = 300;
-            new ToolTip().SetToolTip(_cmbPreset, "Law Enforcement VHF excludes NOAA weather frequencies (162.400-162.550 MHz) and a 50 kHz guard on each side.");
+            _lstPresets = new CheckedPresetList { Margin = new Padding(0, 0, 0, 4), HorizontalScrollbar = true };
+            _lstPresets.Items.AddRange(ScanPresets.Select(p => p.Name).ToArray());
+            _lstPresets.FitItems();
+            new ToolTip().SetToolTip(_lstPresets, "Law Enforcement VHF excludes NOAA weather frequencies (162.400-162.550 MHz) and a 50 kHz guard on each side.");
             BuildSquelchLinkControls();
             _numStart = NewNumeric(3, 0.5m, 1766m, 0.1m);
             _numStop = NewNumeric(3, 0.5m, 1766m, 0.1m);
@@ -117,7 +119,9 @@ namespace RandySDR
 
             // Each logical group is its own card so it can show an active / inactive state independently.
             _cardRange = AddScanCard("Scan Range", Stack(
-                FieldRow(("Band preset", _cmbPreset), ("Scan method", _cmbMethod)),
+                new Label { Text = "Band presets", AutoSize = true, Margin = new Padding(0, 2, 0, 2) },
+                _lstPresets,
+                FieldRow(("Scan method", _cmbMethod)),
                 FieldRow(("Start (MHz)", _numStart), ("Stop (MHz)", _numStop), ("Step (kHz)", _numStep))));
             _cardDetect = AddScanCard("Detection", Stack(
                 OptionRow(_chkAutoThreshold, "Auto trim (dB)", _numAutoTrim),
@@ -135,7 +139,7 @@ namespace RandySDR
             _cardLock = AddScanCard("Locked-out Frequencies", ListSection("Skipped by the scanner", _lstLockouts, btnRemoveLockout, btnClearLockouts), 25);
             _wideCards.UnionWith(new[] { _cardRange, _cardDetect, _cardBehave });
             BuildRobotCard();
-            HookCardCollapse(groupBox1, groupBox2, groupBox3, groupBox4, groupBoxAudio, groupBox6,
+            HookCardCollapse(groupBox1, groupBox6,
                 _cardRange, _cardDetect, _cardBehave, _cardControl, _cardGraph, _cardLog, _cardLock, _cardRobot);
 
             LoadScanSettingsToUi();
@@ -144,11 +148,11 @@ namespace RandySDR
             SizeWorkspace();
             InitializeDashboard();
 
-            _cmbPreset.SelectedIndexChanged += PresetChanged;
+            _lstPresets.CheckedPresetsChanged += PresetChanged;
             foreach (var n in new[] { _numStart, _numStop, _numStep })
                 n.ValueChanged += (_, _) =>
                 {
-                    if (!_loadingScanUi) _cmbPreset.SelectedIndex = 0;
+                    if (!_loadingScanUi && _lstPresets.PresetIndex != 0) _lstPresets.SetCheckedIndices(Array.Empty<int>());
                     ReadScanSettingsFromUi();
                 };
             foreach (var n in new[] { _numHold, _numSettle })
@@ -161,7 +165,7 @@ namespace RandySDR
                 if (_loadingScanUi) return;
                 ReadScanSettingsFromUi();
                 if (_chkAutoMode.Checked && _scanner is { State: not ScanState.Idle } scanner)
-                    SelectModeForBand((scanner.State == ScanState.Locked ? scanner.LockedHz : scanner.ChannelHz[0]) / 1e6);
+                    SelectModeForBand((scanner.State == ScanState.Locked ? scanner.LockedHz : scanner.CurrentRange!.StartMHz * 1e6) / 1e6);
             };
             _chkLog.CheckedChanged += (_, _) => ReadScanSettingsFromUi();
             _chkAutoThreshold.CheckedChanged += (_, _) => ReadScanSettingsFromUi();
@@ -345,7 +349,11 @@ namespace RandySDR
             _chkLinkSquelch.Checked = s.LinkSquelch;
             int presetIndex = Array.FindIndex(ScanPresets, p => p.Name == s.PresetName
                 && p.Start == s.StartMHz && p.Stop == s.StopMHz && p.Step == s.StepKHz);
-            _cmbPreset.SelectedIndex = s.UseCbChannels ? CbPresetIndex : Math.Max(0, presetIndex);
+            var savedIndices = (s.PresetNames ?? new List<string>())
+                .Select(name => Array.FindIndex(ScanPresets, p => p.Name == name))
+                .Where(i => i > 0).Distinct().ToArray();
+            _lstPresets.SetCheckedIndices(savedIndices.Length > 1
+                ? savedIndices : new[] { s.UseCbChannels ? CbPresetIndex : Math.Max(0, presetIndex) });
             _loadingScanUi = false;
             RefreshLockoutList();
             RefreshThresholdLabel();
@@ -358,13 +366,16 @@ namespace RandySDR
             double start = (double)_numStart.Value;
             double stop = (double)_numStop.Value;
             double step = (double)_numStep.Value;
-            bool useCb = _cmbPreset.SelectedIndex == CbPresetIndex;
-            string? preset = _cmbPreset.SelectedIndex > 0
-                ? ScanPresets[_cmbPreset.SelectedIndex].Name : null;
+            bool useCb = _lstPresets.PresetIndex == CbPresetIndex;
+            string? preset = _lstPresets.PresetIndex > 0
+                ? ScanPresets[_lstPresets.PresetIndex].Name : null;
+            var presetNames = _lstPresets.CheckedPresetIndices.Count > 1
+                ? _lstPresets.CheckedPresetIndices.Select(i => ScanPresets[i].Name).ToList() : new List<string>();
             var method = (ScanMethod)Math.Max(0, _cmbMethod.SelectedIndex);
             bool running = _scanner is { State: not ScanState.Idle };
             bool changed = s.StartMHz != start || s.StopMHz != stop || s.StepKHz != step
-                || s.UseCbChannels != useCb || s.PresetName != preset || s.Method != method;
+                || s.UseCbChannels != useCb || s.PresetName != preset || s.Method != method
+                || !(s.PresetNames ?? new List<string>()).SequenceEqual(presetNames);
             _scanRangeError = running && (stop <= start || step <= 0)
                 ? "Range not applied: stop must be above start."
                 : null;
@@ -375,6 +386,7 @@ namespace RandySDR
                 s.StepKHz = step;
                 s.UseCbChannels = useCb;
                 s.PresetName = preset;
+                s.PresetNames = presetNames;
                 s.Method = method;
             }
             s.Hold = (HoldMode)Math.Max(0, _cmbHold.SelectedIndex);
@@ -394,7 +406,7 @@ namespace RandySDR
             {
                 if (_robotScanActive && _scanner!.State == ScanState.Locked)
                     _robot?.EndRecording("scan-replanned");
-                if (!_scanner!.Start(out string error))
+                if (!_scanner!.Start(out string error, SelectedScanRanges()))
                 {
                     StopScan();
                     MessageBox.Show(error, "Scanner", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -402,7 +414,7 @@ namespace RandySDR
                 }
                 _noiseFloorDb = float.NaN;
                 ApplyLinkedSquelch();
-                if (s.AutoSelectMode) SelectModeForBand(_scanner.ChannelHz[0] / 1e6);
+                if (s.AutoSelectMode) SelectModeForBand(_scanner.CurrentRange!.StartMHz);
             }
             if (running) UpdateScanUi();
         }
@@ -431,7 +443,7 @@ namespace RandySDR
         private void PresetChanged(object? sender, EventArgs e)
         {
             if (_loadingScanUi) return;
-            int i = _cmbPreset.SelectedIndex;
+            int i = _lstPresets.PresetIndex;
             if (i <= 0)
             {
                 ReadScanSettingsFromUi();
@@ -458,6 +470,14 @@ namespace RandySDR
             if (_scanRangeError == null && _scanSettings.AutoSelectMode)
                 SelectModeForBand(p.Start);
         }
+
+        private IReadOnlyList<ScanRange>? SelectedScanRanges() => _lstPresets.CheckedPresetIndices.Count <= 1
+            ? null
+            : _lstPresets.CheckedPresetIndices.Select(i =>
+            {
+                var p = ScanPresets[i];
+                return new ScanRange(p.Name, p.Start, p.Stop, p.Step, i == CbPresetIndex);
+            }).ToArray();
 
         private void ToggleScan(bool useRobot)
         {
@@ -487,7 +507,7 @@ namespace RandySDR
             _robotScanActive = useRobot;
             if (useRobot) _robot!.AttachScanner(_scanner);
 
-            if (!_scanner.Start(out string error))
+            if (!_scanner.Start(out string error, SelectedScanRanges()))
             {
                 if (useRobot) _robot!.DetachScanner(_scanner);
                 _robotScanActive = false;
@@ -496,7 +516,7 @@ namespace RandySDR
                 return;
             }
 
-            if (_scanSettings.AutoSelectMode) SelectModeForBand(_scanner.ChannelHz[0] / 1e6);
+            if (_scanSettings.AutoSelectMode) SelectModeForBand(_scanner.CurrentRange!.StartMHz);
             _noiseFloorDb = float.NaN;
             ApplyLinkedSquelch();
             // Wideband hops span ~1.9 MHz; a narrow tuner IF filter (default 200 kHz) would attenuate all but the middle of each hop.
@@ -513,6 +533,17 @@ namespace RandySDR
             sc.SignalLocked += OnScanLocked;
             sc.Updated += OnScanUpdated;
             sc.QuietChannelMeasured += OnQuietChannelMeasured;
+            sc.RangeChanged += range =>
+            {
+                InvalidateSquelchCalibration();
+                if (_scanSettings.AutoSelectMode) SelectModeForRange(range.StartMHz, range);
+            };
+            sc.StreamProblem += (message, fatal) =>
+            {
+                if (fatal) StopScan();
+                lblStatus.Text = message;
+                lblStatus.ForeColor = fatal ? Color.Red : Color.Orange;
+            };
             return sc;
         }
 
@@ -548,7 +579,7 @@ namespace RandySDR
             RetuneRadio((uint)Math.Round(hz));
             RefreshScanMute();
 
-            string channel = _scanSettings.UseCbChannels && CbChannels.TryGetChannel(hz, out var cb) ? cb.Label : "";
+            string channel = (_scanner?.CurrentRange?.UseCbChannels ?? _scanSettings.UseCbChannels) && CbChannels.TryGetChannel(hz, out var cb) ? cb.Label : "";
             lblStatus.Text = $"Scanner locked: {(channel.Length > 0 ? $"CB {channel} " : "")}{mhz:0.0000} MHz (+{db:F0} dB)";
             lblStatus.ForeColor = Color.Green;
 
@@ -596,6 +627,7 @@ namespace RandySDR
             var state = sc?.State ?? ScanState.Idle;
             bool running = state != ScanState.Idle;
 
+            UpdateWorkspaceStatus();
             ApplyLinkedSquelch();
             _btnScanToggle.Text = running && !_robotScanActive ? "Stop normal scan" : "Start normal scan";
             _btnRobotScan.Text = running && _robotScanActive ? "Stop robot scan" : "Start robot scan";
@@ -603,7 +635,7 @@ namespace RandySDR
             _btnRobotScan.Enabled = _robot != null && (!running || _robotScanActive);
             _btnResume.Enabled = state == ScanState.Locked;
             _btnLockout.Enabled = true;
-            foreach (Control c in new Control[] { _numStart, _numStop, _numStep, _cmbMethod, _cmbPreset })
+            foreach (Control c in new Control[] { _numStart, _numStop, _numStep, _cmbMethod, _lstPresets })
                 c.Enabled = true;
             UpdateCardStates();
 
@@ -618,20 +650,20 @@ namespace RandySDR
             {
                 _lblScanStatus.Text = "Idle - choose normal or robot scan";
                 _lblScanStatus.ForeColor = Color.FromArgb(150, 156, 170);
-                if (sc != null) _scanGraph.SetData(sc.Strength, sc.ChannelHz, -1, false, _scanSettings.UseCbChannels);
+                if (sc != null) _scanGraph.SetData(sc.Strength, sc.ChannelHz, -1, false,
+                    _scanSettings.UseCbChannels || _scanSettings.PresetNames?.Contains(ScanPresets[CbPresetIndex].Name) == true);
                 return;
             }
 
-            int marker = -1;
-            if (state == ScanState.Locked)
-                for (int i = 0; i < sc.ChannelHz.Count; i++)
-                    if (sc.ChannelHz[i] == sc.LockedHz) { marker = i; break; }
+            int marker = state == ScanState.Locked ? sc.LockedChannelIndex : -1;
 
-            _scanGraph.SetData(sc.Strength, sc.ChannelHz, marker, true, _scanSettings.UseCbChannels);
+            _scanGraph.SetData(sc.Strength, sc.ChannelHz, marker, true,
+                _scanSettings.UseCbChannels || _scanSettings.PresetNames?.Contains(ScanPresets[CbPresetIndex].Name) == true);
             _lblScanStatus.Text = sc.IsStartupSettling
                 ? "Settling radio before scanning..."
+                : sc.IsBandSettling ? "Settling radio for next band..."
                 : state == ScanState.Locked
-                ? $"LOCKED {(_scanSettings.UseCbChannels && CbChannels.TryGetChannel(sc.LockedHz, out var cb) ? $"CB {cb.Label} " : "")}{sc.LockedHz / 1e6:0.0000} MHz  signal +{sc.LockedStrengthDb:F1} dB  (floor {sc.NoiseFloorDb:F1} dBFS)"
+                ? $"LOCKED {(sc.CurrentRange?.UseCbChannels == true && CbChannels.TryGetChannel(sc.LockedHz, out var cb) ? $"CB {cb.Label} " : "")}{sc.LockedHz / 1e6:0.0000} MHz  signal +{sc.LockedStrengthDb:F1} dB  (floor {sc.NoiseFloorDb:F1} dBFS)"
                 : $"Scanning {sc.CurrentHz / 1e6:F3} MHz   floor {sc.NoiseFloorDb:F1} dBFS   sweeps: {sc.SweepCount}";
             if (_scanRangeError != null) _lblScanStatus.Text += $"  |  {_scanRangeError}";
             _lblScanStatus.ForeColor = _scanRangeError != null ? Color.Orange
@@ -659,10 +691,6 @@ namespace RandySDR
             }
 
             Set(groupBox1, true, _deviceOpening ? "OPENING DEVICE" : receiving ? "RECEIVING" : open ? "DEVICE READY" : "NO DEVICE OPEN", receiving ? green : open ? blue : amber);
-            Set(groupBox2, open, open ? null : "OPEN DEVICE");
-            Set(groupBox3, open, open ? null : "OPEN DEVICE");
-            Set(groupBox4, open, open ? null : "OPEN DEVICE");
-            Set(groupBoxAudio, true, open ? null : "OPEN DEVICE", open ? blue : amber);
             Set(groupBox6, spectrumOn, spectrumOn ? null : open ? "OFF" : "OPEN DEVICE");
 
             bool usable = receiving || running;
@@ -682,7 +710,7 @@ namespace RandySDR
             _cardRange.Enabled = true;
             // Before wrapping, direct children include controls with their own enabled state.
             if (!_dashboardReady) return;
-            var deviceCards = new[] { groupBox2, groupBox3, groupBox4, groupBoxAudio, _cardRange, _cardDetect, _cardBehave, _cardControl };
+            var deviceCards = new[] { _cardRange, _cardDetect, _cardBehave, _cardControl };
             foreach (var c in deviceCards)
                 if (c != null)
                     foreach (Control child in c.Controls)
@@ -730,11 +758,18 @@ namespace RandySDR
             File.WriteAllLines(dlg.FileName, lines);
         }
 
-        private void SelectModeForBand(double mhz)
+        private void SelectModeForBand(double mhz) =>
+            SelectModeForRange(mhz, _scanner is { State: not ScanState.Idle } ? _scanner.CurrentRange : null);
+
+        private void SelectModeForRange(double mhz, ScanRange? range)
         {
-            var preset = ScanPresets.FirstOrDefault(p => p.Name == _scanSettings.PresetName
-                && p.Start == _scanSettings.StartMHz && p.Stop == _scanSettings.StopMHz && p.Step == _scanSettings.StepKHz);
-            DemodulationMode? mode = _scanSettings.UseCbChannels && CbChannels.TryGetChannel(mhz * 1e6, out var cb)
+            string? presetName = range?.PresetName ?? _scanSettings.PresetName;
+            double start = range?.StartMHz ?? _scanSettings.StartMHz;
+            double stop = range?.StopMHz ?? _scanSettings.StopMHz;
+            double step = range?.StepKHz ?? _scanSettings.StepKHz;
+            var preset = ScanPresets.FirstOrDefault(p => p.Name == presetName
+                && p.Start == start && p.Stop == stop && p.Step == step);
+            DemodulationMode? mode = (range?.UseCbChannels ?? _scanSettings.UseCbChannels) && CbChannels.TryGetChannel(mhz * 1e6, out var cb)
                 ? cb.Mode : preset.Mode ?? mhz switch
             {
                 >= 87.5 and <= 108 => DemodulationMode.WideFm,

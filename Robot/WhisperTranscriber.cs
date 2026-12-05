@@ -79,7 +79,8 @@ namespace RandySDR
             {
                 var factory = await EnsureFactoryAsync(ct);
                 float[] pcm = Load16kMono(wavPath);
-                if (pcm.Length < 16000 / 2) return "";
+                if (pcm.Length == 0) return "";
+                if (pcm.Length < 16000) Array.Resize(ref pcm, 16000);
                 using var processor = BuildProcessor(factory);
                 var lines = new List<string>();
                 Status = "Transcribing...";

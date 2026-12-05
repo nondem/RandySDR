@@ -47,7 +47,7 @@ namespace RandySDR
             _workspaceStatusLabel = new Label
             {
                 Name = "lblWorkspaceStatus", AccessibleName = "Application status",
-                Text = "Ready", AutoSize = true, Anchor = AnchorStyles.Left,
+                Text = "Device closed", AutoSize = true, Anchor = AnchorStyles.Left,
                 TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false,
                 ForeColor = Color.FromArgb(150, 220, 255), Margin = new Padding(12, 0, 3, 0)
             };
@@ -55,12 +55,27 @@ namespace RandySDR
             return toolbar;
         }
 
+        private void UpdateWorkspaceStatus()
+        {
+            if (_workspaceStatusLabel == null) return;
+
+            var scanner = _scanner;
+            bool locked = btnStop.Enabled && scanner?.State == ScanState.Locked;
+            _workspaceStatusLabel.ForeColor = locked ? Color.Red : Color.FromArgb(150, 220, 255);
+            _workspaceStatusLabel.Text = _deviceOpening ? "Opening device..."
+                : !btnClose.Enabled ? "Device closed"
+                : !btnStop.Enabled ? (_receiverStopped ? "Device stopped" : "Device opened")
+                : scanner is { State: ScanState.Locked } ? $"{(_robotScanActive ? "Robot scan" : "Scan")} | LOCK {scanner.LockedHz / 1e6:0.0000} MHz"
+                : scanner?.State == ScanState.Scanning ? (_robotScanActive ? "Robot scan running" : "Scanning")
+                : "Device started";
+        }
+
         private void InitializeDashboard()
         {
             foreach (var card in _defaultCards)
             {
                 _panelVisibility.Add(card, true);
-                _dashboardMinimum.Add(card, new Size(240, card.HeaderHeight + 70));
+                _dashboardMinimum.Add(card, new Size(card.Name == "radio" ? 800 : 240, card.HeaderHeight + 70));
                 WrapDashboardContent(card);
                 AddDashboardHandles(card);
                 RegisterDashboardFocus(card, card);
@@ -289,12 +304,16 @@ namespace RandySDR
         {
             int available = Math.Max(620, _workspaceScroll.ClientSize.Width - 30);
             int columns = Math.Max(1, available / (compact ? 450 : 550));
-            int width = Math.Max(420, available / columns - 10);
+            int columnWidth = Math.Max(420, available / columns - 10);
             var heights = new int[columns];
             var layout = new DashboardLayout { Name = compact ? "Compact" : "Default" };
             foreach (var card in _defaultCards)
             {
-                int column = Array.IndexOf(heights, heights.Min());
+                bool wide = card.Name == "radio";
+                int span = wide ? Math.Min(2, columns) : 1;
+                int column = wide ? 0 : Array.IndexOf(heights, heights.Min());
+                int top = wide ? heights.Take(span).Max() : heights[column];
+                int width = wide ? Math.Max(_dashboardMinimum[card].Width, span * columnWidth + (span - 1) * 10) : columnWidth;
                 var viewport = card.Controls.OfType<Panel>().SingleOrDefault();
                 var content = viewport?.Controls[0];
                 Control? settings = content?.Controls.Count == 1 && content.Controls[0].AutoSize
@@ -303,14 +322,20 @@ namespace RandySDR
                     : settings.GetPreferredSize(new Size(Math.Max(360, width - card.Padding.Horizontal), 0)).Height
                         + card.HeaderHeight + card.Padding.Vertical;
                 preferredHeight = Math.Max(_dashboardMinimum[card].Height, preferredHeight);
-                int height = compact ? Math.Max(card.HeaderHeight + 90, Math.Min(preferredHeight, 200))
+                int height = compact && card != _cardRange ? Math.Max(card.HeaderHeight + 90, Math.Min(preferredHeight, 200))
                     : preferredHeight;
                 layout.Panels.Add(new DashboardPanelLayout
                 {
-                    Id = card.Name, X = column * (width + 10), Y = heights[column],
+                    Id = card.Name, X = wide ? 0 : column * (columnWidth + 10), Y = top,
                     Width = width, Height = height, Z = layout.Panels.Count
                 });
-                heights[column] += height + 10;
+                if (wide)
+                {
+                    for (int i = 0; i < span; i++)
+                        heights[i] = top + height + 10;
+                }
+                else
+                    heights[column] += height + 10;
             }
             return layout;
         }

@@ -4,6 +4,7 @@ namespace RandySDR
     public partial class Form1
     {
         private bool _deviceOpening;
+        private bool _receiverStopped;
         private bool _closeAfterOpen;
         private Func<Func<int[]>, Task<int[]>> _runDeviceOpen = operation => Task.Run(operation);
 
@@ -60,6 +61,7 @@ namespace RandySDR
             cmbDevices.Enabled = false;
             lblStatus.Text = $"Opening device: {device.Name}...";
             lblStatus.ForeColor = Color.Orange;
+            UpdateWorkspaceStatus();
             UpdateCardStates();
 
             try
@@ -181,6 +183,8 @@ namespace RandySDR
 
                 btnStart.Enabled = false;
                 btnStop.Enabled = true;
+                _receiverStopped = false;
+                UpdateWorkspaceStatus();
                 ApplyLinkedSquelch();
 
                 if (_sdr.IsTestMode)
@@ -208,6 +212,8 @@ namespace RandySDR
             _pipeline?.Stop();
             btnStart.Enabled = true;
             btnStop.Enabled = false;
+            _receiverStopped = true;
+            UpdateWorkspaceStatus();
             ApplyLinkedSquelch();
             lblStatus.Text = "Stopped";
             lblStatus.ForeColor = Color.Orange;

@@ -63,6 +63,14 @@ namespace RandySDR
             _fs.Dispose();
         }
 
+        public void Discard()
+        {
+            if (_closed) return;
+            _closed = true;
+            _fs.Dispose();
+            File.Delete(Path);
+        }
+
         public void Dispose() => Close();
     }
 }

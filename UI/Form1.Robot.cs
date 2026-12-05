@@ -13,7 +13,12 @@ namespace RandySDR
         private ComboBox _cmbRobotLockout = null!;
         private Label _lblRobotStatus = null!;
         private ListView _lstRobotClips = null!, _lstRobotLockouts = null!;
-        private readonly Dictionary<long, bool> _checkedStates = new();
+        private readonly HashSet<long> _markedClips = new();
+        private readonly HashSet<long> _junkClips = new();
+        private bool _refreshingRobotLists;
+        private Func<string, bool> _confirmClipDeletion = null!;
+        private Action _updateClipActions = null!;
+        private Action _updateLockoutActions = null!;
         private readonly System.Windows.Forms.Timer _robotTimer = new() { Interval = 500 };
         private bool _loadingRobotUi;
         private volatile bool _robotDirty = true;
@@ -26,7 +31,7 @@ namespace RandySDR
             {
                 var config = RobotConfig.Load();
                 _robot = new RobotController(config, new RobotStore(Path.Combine(LayoutDirectory, "robot.db")),
-                    () => _scanSettings.StepKHz * 1000.0);
+                    () => _scanner?.CurrentStepHz ?? _scanSettings.StepKHz * 1000.0);
                 _robot.SetModeProvider(() => GetDemodulationMode().ToString());
                 _robot.Changed += () => _robotDirty = true;
             }
@@ -60,60 +65,44 @@ namespace RandySDR
                 settings.ShowDialog(this);
             };
 
-            _lstRobotClips = NewRobotList(true, "Delete", 35, "Time", 70, "MHz", 80, "Class", 70, "Sec", 40, "Status", 110, "Category", 90, "Urgency", 60, "Transcript", 200);
-            _lstRobotClips.BackColor = Color.FromArgb(25, 25, 25);
-            _lstRobotClips.ForeColor = Color.Yellow;
-            _lstRobotClips.Font = new Font("Consolas", 9f);
-            
-            // Auto-size columns after form loads and remove empty far-right column
-            _lstRobotClips.SizeChanged += (s, e) =>
-            {
-                // Auto-size all columns to fit their content
-                for (int i = 0; i < _lstRobotClips.Columns.Count; i++)
-                {
-                    _lstRobotClips.Columns[i].AutoResize(ColumnHeaderAutoResizeStyle.ColumnContent);
-                }
-                
-                // Check if the last column (Transcript) is empty and hide it if so
-                var lastColumn = _lstRobotClips.Columns[_lstRobotClips.Columns.Count - 1];
-                bool hasAnyTranscripts = _lstRobotClips.Items.Cast<ListViewItem>().Any(item => 
-                    item.SubItems.Count > _lstRobotClips.Columns.Count - 1 && 
-                    !string.IsNullOrWhiteSpace(item.SubItems[_lstRobotClips.Columns.Count - 1].Text));
-                
-                if (!hasAnyTranscripts)
-                {
-                    lastColumn.Width = 0;
-                }
-            };
+            _lstRobotClips = NewRobotList(true, "Mark", 55, "Time", 80, "MHz", 90, "Class", 80, "Sec", 50, "Status", 120, "Category", 100, "Urgency", 70, "Transcript", 240);
             _lstRobotLockouts = NewRobotList(false, "MHz", 80, "Status", 80, "Reason", 400);
             var btnPlay = NewButton("Play");
             var btnStar = NewButton("Star");
             var btnWrong = NewButton("Wrong");
             var btnRedo = NewButton("Re-run AI");
-            var btnDelete = NewButton("Delete");
+            var btnDelete = NewButton("Delete selected");
             var btnDeleteJunk = NewButton("Delete junk");
+            var btnDeleteAll = NewButton("Delete all clips");
             var btnOpen = NewButton("Open folder");
             var btnAccept = NewButton("Accept");
             var btnRestore = NewButton("Restore");
-            var btnMarkDelete = NewButton("Mark delete");
-            var btnUnmarkDelete = NewButton("Unmark delete");
-            var btnClearAllMarks = NewButton("Clear all marks");
+            var btnMarkDelete = NewButton("Mark selected");
+            var btnUnmarkDelete = NewButton("Unmark selected");
+            var btnClearAllMarks = NewButton("Clear marks");
 
-            var layout = new TableLayoutPanel { ColumnCount = 1, RowCount = 4, Margin = Padding.Empty };
+            var layout = new TableLayoutPanel { ColumnCount = 1, RowCount = 3, Margin = Padding.Empty };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 60));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
-            var clipsSection = ListSection(null, _lstRobotClips, btnPlay, btnStar, btnWrong, btnRedo, btnDelete, btnDeleteJunk, btnOpen);
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var clipsSection = ListSection(null, _lstRobotClips, btnPlay, btnStar, btnWrong, btnRedo, btnOpen, btnDelete, btnDeleteJunk, btnDeleteAll);
             clipsSection.Controls.RemoveAt(0);
             var clipHeader = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty };
-            clipHeader.Controls.Add(new Label { Text = "Recent clips", AutoSize = true, Margin = new Padding(0, 7, 8, 0) });
             var btnDetails = new Button { Text = "View details", AutoSize = true, Enabled = false };
             clipHeader.Controls.Add(btnDetails);
             clipsSection.Controls.Add(clipHeader, 0, 0);
-            var lockSection = ListSection("Lockout suggestions / auto-lockouts", _lstRobotLockouts, btnAccept, btnRestore);
-            foreach (var c in new Control[] { flags, _lblRobotStatus, clipsSection, lockSection })
+            var lockSection = ListSection("Suggestions / automatic lockouts", _lstRobotLockouts, btnAccept, btnRestore);
+            var tabs = new TabControl { Dock = DockStyle.Fill, Name = "tabsRobot" };
+            var clipsTab = new TabPage("Recent clips") { BackColor = CardGroupBox.CardColor };
+            var lockoutsTab = new TabPage("Lockouts") { BackColor = CardGroupBox.CardColor };
+            clipsSection.Dock = DockStyle.Fill;
+            lockSection.Dock = DockStyle.Fill;
+            clipsTab.Controls.Add(clipsSection);
+            lockoutsTab.Controls.Add(lockSection);
+            tabs.TabPages.Add(clipsTab);
+            tabs.TabPages.Add(lockoutsTab);
+            foreach (var c in new Control[] { flags, _lblRobotStatus, tabs })
             {
                 c.Dock = DockStyle.Fill;
                 layout.Controls.Add(c);
@@ -171,7 +160,6 @@ namespace RandySDR
                 using var details = new ClipDetailsForm(clip);
                 details.ShowDialog(this);
             }
-            _lstRobotClips.SelectedIndexChanged += (_, _) => btnDetails.Enabled = _lstRobotClips.SelectedItems.Count == 1;
             btnDetails.Click += (_, _) => { if (_lstRobotClips.SelectedItems.Count == 1 && SelClip() is long id) ShowClipDetails(id); };
             _lstRobotClips.MouseDoubleClick += (_, e) =>
             {
@@ -186,46 +174,43 @@ namespace RandySDR
                     ShowClipDetails(id);
                 }
             };
-            void DeleteIds(List<long> ids, string what)
+            _confirmClipDeletion = message => MessageBox.Show(this, message, "Delete clips",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+
+            void DeleteIds(List<long> ids, string what, bool junkOnly = false, bool all = false)
             {
                 if (ids.Count == 0 || _robot == null) return;
-                if (ids.Count > 1 && MessageBox.Show(this, $"Delete {ids.Count} {what}?") != DialogResult.Yes) return;
+                string message = all
+                    ? $"Delete all {ids.Count} clips from the log and permanently delete their audio files, including starred and queued clips? Clip history is retained. Clips added while this dialog is open or afterward are not included."
+                    : $"Permanently delete the audio for {ids.Count} {what}? Clip history is retained.";
+                if (!_confirmClipDeletion(message)) return;
+                var errors = new List<string>();
+                int skipped = 0;
                 foreach (var id in ids)
                 {
-                    try { _robot.DeleteClip(id); }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    try
                     {
-                        MessageBox.Show(this, $"Could not delete clip {id}: {ex.Message}", "Delete clips", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        if (junkOnly && (_robot.Store.GetClip(id) is not { Deleted: false } clip || !IsDeletableJunk(clip)))
+                        {
+                            skipped++;
+                            continue;
+                        }
+                        _robot.DeleteClip(id);
+                        _markedClips.Remove(id);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+                        or NotSupportedException or System.Security.SecurityException or Microsoft.Data.Sqlite.SqliteException)
+                    {
+                        errors.Add($"Clip {id}: {ex.Message}");
                     }
                 }
                 RefreshRobotLists();
-            }
-            
-            void DeleteMarkedClips()
-            {
-                var ids = _lstRobotClips.Items.Cast<ListViewItem>()
-                    .Where(i => i.Checked)
-                    .Select(i => (long)i.Tag!).ToList();
-                
-                if (ids.Count == 0 || _robot == null) return;
-                if (MessageBox.Show(this, $"Delete {ids.Count} marked clips?") != DialogResult.Yes) return;
-                
-                foreach (var id in ids)
-                {
-                    try { _robot.DeleteClip(id); }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                    {
-                        MessageBox.Show(this, $"Could not delete clip {id}: {ex.Message}", "Delete clips", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    }
-                }
-                
-                // Unmark all checked items after deletion
-                foreach (ListViewItem item in _lstRobotClips.Items)
-                {
-                    if (item.Checked) item.Checked = false;
-                }
-                
-                RefreshRobotLists();
+                if (errors.Count > 0)
+                    MessageBox.Show(this, "Some clips could not be deleted:\n" + string.Join("\n", errors),
+                        "Delete clips", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (skipped > 0)
+                    MessageBox.Show(this, $"{skipped} clips were no longer eligible for Delete junk and were kept.",
+                        "Delete clips", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             btnPlay.Click += (_, _) =>
             {
@@ -237,16 +222,31 @@ namespace RandySDR
             btnRedo.Click += (_, _) => { foreach (var id in SelClips()) _robot?.Reprocess(id); };
             btnDelete.Click += (_, _) => DeleteIds(SelClips(), "selected clips");
             btnDeleteJunk.Click += (_, _) =>
-                DeleteIds(_lstRobotClips.Items.Cast<ListViewItem>()
-                    .Where(i => !i.SubItems[3].Text.StartsWith('*') && i.SubItems[3].Text.ToUpperInvariant() is "CARRIER" or "TONE" or "NOISE")
-                    .Select(i => (long)i.Tag!).ToList(), "carrier/tone/noise clips");
+                DeleteIds(_robot?.Store.RecentClips(100)
+                    .Where(IsDeletableJunk)
+                    .Select(c => c.Id).ToList() ?? new List<long>(), "visible carrier/tone/noise clips", junkOnly: true);
+            btnDeleteAll.Click += (_, _) =>
+            {
+                if (_robot == null) return;
+                try { DeleteIds(_robot.Store.AllClipIds(), "clips", all: true); }
+                catch (Microsoft.Data.Sqlite.SqliteException ex)
+                {
+                    MessageBox.Show(this, "Could not load clips for deletion: " + ex.Message,
+                        "Delete clips", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            };
             var btnDeleteMarked = NewButton("Delete marked");
+            var clipTip = new ToolTip();
+            clipTip.SetToolTip(_lstRobotClips, "Select rows with Ctrl or Shift, or check the Mark boxes to delete marked clips.");
+            clipTip.SetToolTip(btnDeleteJunk, "Delete visible unstarred carrier, tone and noise clips without transcripts or pending/failed AI.");
+            clipTip.SetToolTip(btnDeleteAll, "Delete every clip in the log, including clips not shown, starred clips and queued clips.");
             clipHeader.Controls.Add(btnMarkDelete);
             clipHeader.Controls.Add(btnUnmarkDelete);
             clipHeader.Controls.Add(btnClearAllMarks);
             clipHeader.Controls.Add(btnDeleteMarked);
             
-            btnDeleteMarked.Click += (_, _) => DeleteMarkedClips();
+            btnDeleteMarked.Click += (_, _) => DeleteIds(_lstRobotClips.Items.Cast<ListViewItem>()
+                .Where(i => i.Checked).Select(i => (long)i.Tag!).ToList(), "marked clips");
             
             btnMarkDelete.Click += (_, _) =>
             {
@@ -270,6 +270,20 @@ namespace RandySDR
             {
                 foreach (ListViewItem item in _lstRobotClips.Items) item.Checked = false;
             };
+            _updateClipActions = () =>
+            {
+                int selected = _lstRobotClips.SelectedItems.Count;
+                bool marked = _lstRobotClips.Items.Cast<ListViewItem>().Any(item => item.Checked);
+                btnDetails.Enabled = btnPlay.Enabled = selected == 1;
+                btnStar.Enabled = btnWrong.Enabled = btnRedo.Enabled = btnDelete.Enabled
+                    = btnMarkDelete.Enabled = btnUnmarkDelete.Enabled = selected > 0;
+                btnDeleteMarked.Enabled = btnClearAllMarks.Enabled = marked;
+                btnDeleteJunk.Enabled = _junkClips.Count > 0;
+                btnDeleteAll.Enabled = _lstRobotClips.Items.Count > 0;
+            };
+            _lstRobotClips.SelectedIndexChanged += (_, _) => _updateClipActions();
+            _lstRobotClips.ItemChecked += (_, _) => _updateClipActions();
+            _updateClipActions();
             // Add sorting on column click (skip delete checkbox column)
             _lstRobotClips.ColumnClick += (_, e) =>
             {
@@ -303,21 +317,14 @@ namespace RandySDR
                     {
                         DeleteIds(selectedIds, "selected clips");
                         e.Handled = true;
+                        e.SuppressKeyPress = true;
                     }
                 }
                 else if (e.Control && e.KeyCode == Keys.A)
                 {
                     foreach (ListViewItem i in _lstRobotClips.Items) i.Selected = true;
                     e.Handled = true;
-                }
-                else if (e.KeyCode == Keys.Space)
-                {
-                    // Toggle checked state for all selected items
-                    foreach (ListViewItem item in _lstRobotClips.SelectedItems)
-                    {
-                        item.Checked = !item.Checked;
-                    }
-                    e.Handled = true;
+                    e.SuppressKeyPress = true;
                 }
                 else if (e.Control && e.KeyCode == Keys.D)
                 {
@@ -335,22 +342,12 @@ namespace RandySDR
                 }
             };
 
-            // Track last clicked item for Shift+Click range selection
-            int? _lastClickedIndex = null;
-
-            // Update delete checkbox text based on checked state
             _lstRobotClips.ItemChecked += (_, e) =>
             {
-                if (e.Item.Index >= 0 && e.Item.Index < _lstRobotClips.Items.Count)
+                if (!_refreshingRobotLists && e.Item.Tag is long id)
                 {
-                    var item = _lstRobotClips.Items[e.Item.Index];
-                    // Update the checkbox column text based on checked state
-                    item.SubItems[0].Text = item.Checked ? "✓" : "X";
-                    // Persist checked state by clip ID
-                    if (item.Tag is long id)
-                    {
-                        _checkedStates[id] = item.Checked;
-                    }
+                    if (e.Item.Checked) _markedClips.Add(id);
+                    else _markedClips.Remove(id);
                 }
             };
 
@@ -378,7 +375,7 @@ namespace RandySDR
             });
             var separator1 = new ToolStripSeparator();
             contextMenu.Items.Add(separator1);
-            contextMenu.Items.Add("Toggle checked (Space)", null, (s, e) =>
+            contextMenu.Items.Add("Toggle marks on selected", null, (s, e) =>
             {
                 foreach (ListViewItem item in _lstRobotClips.SelectedItems)
                 {
@@ -395,82 +392,6 @@ namespace RandySDR
             contextMenu.Items.Add(deleteItem);
             _lstRobotClips.ContextMenuStrip = contextMenu;
 
-            // Enhanced Shift+Click for range selection with visual feedback
-            _lstRobotClips.MouseDown += (_, e) =>
-            {
-                if (e.Button == MouseButtons.Left && _lstRobotClips.GetItemAt(e.X, e.Y) is ListViewItem clickedItem)
-                {
-                    var clickedIndex = clickedItem.Index;
-                    
-                    // If Shift is pressed and there's a previously clicked item, select range
-                    if (Control.ModifierKeys.HasFlag(Keys.Shift) && _lastClickedIndex.HasValue)
-                    {
-                        int start = Math.Min(_lastClickedIndex.Value, clickedIndex);
-                        int end = Math.Max(_lastClickedIndex.Value, clickedIndex);
-                        
-                        // Preserve the first selected item to re-select after range selection
-                        var firstSelected = _lstRobotClips.SelectedItems.Count > 0 ? _lstRobotClips.SelectedItems[0] : null;
-                        
-                        // Select all items in range
-                        for (int i = start; i <= end; i++)
-                        {
-                            _lstRobotClips.Items[i].Selected = true;
-                        }
-                        
-                        // Re-select the first item if it was selected before
-                        if (firstSelected != null)
-                        {
-                            firstSelected.Selected = true;
-                        }
-                    }
-                    
-                    _lastClickedIndex = clickedIndex;
-                }
-            };
-
-            // Reset last clicked index when clicking elsewhere or on header
-            _lstRobotClips.MouseClick += (_, e) =>
-            {
-                if (e.Button == MouseButtons.Left && _lstRobotClips.GetItemAt(e.X, e.Y) == null)
-                {
-                    _lastClickedIndex = null;
-                }
-            };
-
-            // Enhanced selection highlighting with custom colors
-            _lstRobotClips.OwnerDraw = true;
-            _lstRobotClips.DrawColumnHeader += (s, e) =>
-            {
-                if (_lstRobotClips.Focused)
-                {
-                    using var brush = new SolidBrush(Color.FromArgb(50, 100, 180));
-                    e.Graphics.FillRectangle(brush, e.Bounds);
-                    ControlPaint.DrawFocusRectangle(e.Graphics, e.Bounds);
-                }
-                // Draw header text in yellow
-                using var headerBrush = new SolidBrush(Color.Yellow);
-                e.Graphics.DrawString(e.Header.Text, _lstRobotClips.Font, headerBrush, e.Bounds, StringFormat.GenericDefault);
-            };
-            _lstRobotClips.DrawItem += (s, e) =>
-            {
-                if (e.Item.Selected && _lstRobotClips.Focused)
-                {
-                    // Draw selection highlight with better color
-                    using var brush = new SolidBrush(Color.FromArgb(30, 120, 200));
-                    e.Graphics.FillRectangle(brush, e.Bounds);
-                }
-                e.DrawBackground();
-                ControlPaint.DrawFocusRectangle(e.Graphics, e.Bounds);
-                
-                // Draw item text in yellow (only for visible columns)
-                using var textBrush = new SolidBrush(Color.Yellow);
-                int visibleColumns = _lstRobotClips.Columns.Count;
-                for (int i = 0; i < Math.Min(e.Item.SubItems.Count, visibleColumns); i++)
-                {
-                    var subItem = e.Item.SubItems[i];
-                    e.Graphics.DrawString(subItem.Text, _lstRobotClips.Font, textBrush, subItem.Bounds, StringFormat.GenericDefault);
-                }
-            };
             btnOpen.Click += (_, _) =>
             {
                 if (_robot == null) return;
@@ -478,6 +399,14 @@ namespace RandySDR
             };
             btnAccept.Click += (_, _) => { if (SelLock() is long id) _robot?.AcceptSuggestion(id); };
             btnRestore.Click += (_, _) => { if (SelLock() is long id) _robot?.RestoreLockout(id); };
+            _updateLockoutActions = () =>
+            {
+                var selected = _lstRobotLockouts.SelectedItems.Cast<ListViewItem>().FirstOrDefault();
+                btnAccept.Enabled = selected != null && selected.SubItems[1].Text == "suggested";
+                btnRestore.Enabled = selected != null;
+            };
+            _lstRobotLockouts.SelectedIndexChanged += (_, _) => _updateLockoutActions();
+            _updateLockoutActions();
 
             _robotTimer.Tick += (_, _) => RobotTick();
             _robotTimer.Start();
@@ -496,10 +425,14 @@ namespace RandySDR
 
         private static ListView NewRobotList(bool multi, params object[] cols)
         {
-            var lv = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true, MultiSelect = multi, HideSelection = false, Margin = new Padding(0, 4, 0, 4), CheckBoxes = true };
+            var lv = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true, MultiSelect = multi, HideSelection = false, Margin = new Padding(0, 4, 0, 4), CheckBoxes = multi };
             for (int i = 0; i < cols.Length; i += 2) lv.Columns.Add((string)cols[i], (int)cols[i + 1]);
             return lv;
         }
+
+        private static bool IsDeletableJunk(ClipRow clip) =>
+            !clip.Starred && clip.Transcript.Length == 0 && (clip.Class is "CARRIER" or "TONE" or "NOISE")
+            && clip.Status is not ("ai-queued" or "ai-queue-full" or "ai-failed" or "audio-unavailable");
 
         private void RobotTick()
         {
@@ -510,16 +443,16 @@ namespace RandySDR
                 _robot.RefreshLockoutCache();
                 _robotDirty = true;
             }
-            if (_robotScanActive && _scanner is { State: ScanState.Locked } && _robot.Recorder.ScreeningReason is { } reason)
+            if (_robotScanActive && _scanner is { State: ScanState.Locked }
+                && _robot.Recorder.TryRejectScreened(out string? reason))
             {
-                _robot.EndRecording("screened-" + reason);
-                _scanner.Resume();
+                _scanner.ResumeAfterAutomaticSkip();
                 _lblScreener.Text = "ScreenerBot filtered: " + reason;
             }
             else if (_robotScanActive && _robot.EarlySkipDue && _scanner is { State: ScanState.Locked })
             {
                 _robot.EndRecording("early-skip");
-                _scanner.Resume();
+                _scanner.ResumeAfterAutomaticSkip();
             }
 
             var r = _robot.Recorder;
@@ -547,10 +480,11 @@ namespace RandySDR
                 ? whisperStatus : _robot.AiStatus;
             string ai = string.IsNullOrEmpty(aiStatus) ? "" : " | " + aiStatus;
             string err = r.LastError is { Length: > 0 } e ? " | " + e : "";
+            string discardError = r.DiscardError is { Length: > 0 } d ? " | " + d : "";
             string lost = _robot.LostAnalysisClips > 0 ? $" | unindexed clips {_robot.LostAnalysisClips}" : "";
-            _lblRobotStatus.Text = $"{state} | dropped {r.DroppedBlocks} | AI queue {_robot.AiBacklog}{lost}{disk}{ai}{err}" +
+            _lblRobotStatus.Text = $"{state} | dropped {r.DroppedBlocks} | AI queue {_robot.AiBacklog}{lost}{disk}{ai}{err}{discardError}" +
                 (_robotError == null ? "" : " | " + _robotError);
-            _lblRobotStatus.ForeColor = r.IsWriting ? Color.Firebrick : Color.Gray;
+            _lblRobotStatus.ForeColor = r.IsWriting || r.DiscardError != null ? Color.Firebrick : Color.Gray;
 
             if (!_robotDirty) return;
             _robotDirty = false;
@@ -565,24 +499,33 @@ namespace RandySDR
                 var clips = _robot.Store.RecentClips(100);
                 var lockouts = _robot.Store.Lockouts("suggested", "active");
                 var selClips = _lstRobotClips.SelectedItems.Cast<ListViewItem>().Select(i => (long)i.Tag!).ToHashSet();
+                _junkClips.Clear();
+                _junkClips.UnionWith(clips.Where(IsDeletableJunk).Select(c => c.Id));
+                _markedClips.IntersectWith(clips.Select(c => c.Id));
+                _refreshingRobotLists = true;
                 _lstRobotClips.BeginUpdate();
                 try
                 {
                     _lstRobotClips.Items.Clear();
                     foreach (var c in clips)
                     {
-                        // Restore checked state if previously marked
-                        bool isChecked = _checkedStates.TryGetValue(c.Id, out var savedState) && savedState;
                         var item = new ListViewItem(new[]
                         {
-                            isChecked ? "✓" : "X", c.StartUtc.ToLocalTime().ToString("HH:mm:ss"), (c.Hz / 1e6).ToString("0.0000"),
+                            "", c.StartUtc.ToLocalTime().ToString("HH:mm:ss"), (c.Hz / 1e6).ToString("0.0000"),
                             (c.Starred ? "* " : "") + c.Class, c.DurationSec.ToString("0"), c.Status,
                             c.Category, c.Urgency.ToString(), c.Transcript
-                        }) { Tag = c.Id, Selected = selClips.Contains(c.Id), Checked = isChecked };
+                        }) { Tag = c.Id };
                         _lstRobotClips.Items.Add(item);
+                        item.Checked = _markedClips.Contains(c.Id);
+                        item.Selected = selClips.Contains(c.Id);
                     }
                 }
-                finally { _lstRobotClips.EndUpdate(); }
+                finally
+                {
+                    _lstRobotClips.EndUpdate();
+                    _refreshingRobotLists = false;
+                }
+                _updateClipActions();
 
                 long? selLock = _lstRobotLockouts.SelectedItems.Count > 0 ? (long)_lstRobotLockouts.SelectedItems[0].Tag! : null;
                 _lstRobotLockouts.BeginUpdate();
@@ -590,10 +533,14 @@ namespace RandySDR
                 {
                     _lstRobotLockouts.Items.Clear();
                     foreach (var l in lockouts)
-                        _lstRobotLockouts.Items.Add(new ListViewItem(new[] { (l.Hz / 1e6).ToString("0.0000"), l.Status, l.Reason })
-                        { Tag = l.Id, Selected = l.Id == selLock });
+                    {
+                        var item = new ListViewItem(new[] { (l.Hz / 1e6).ToString("0.0000"), l.Status, l.Reason }) { Tag = l.Id };
+                        _lstRobotLockouts.Items.Add(item);
+                        item.Selected = l.Id == selLock;
+                    }
                 }
                 finally { _lstRobotLockouts.EndUpdate(); }
+                _updateLockoutActions();
                 _robotError = null;
             }
             catch (Exception ex)
