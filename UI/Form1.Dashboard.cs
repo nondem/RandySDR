@@ -8,6 +8,7 @@ namespace RandySDR
         private bool _dashboardSnap = true;
         private ComboBox _layoutChoice = null!;
         private Button _lockLayoutButton = null!;
+        private Label _workspaceStatusLabel = null!;
         private ToolStripDropDownButton _panelMenu = null!;
         private DashboardLayout _defaultDashboard = null!;
         private DashboardLayout? _pendingDashboard;
@@ -43,7 +44,14 @@ namespace RandySDR
             snap.CheckedChanged += (_, _) => _dashboardSnap = snap.Checked;
             var settings = new Button { Text = "Settings...", AutoSize = true };
             settings.Click += (_, _) => OpenRobotSettings();
-            toolbar.Controls.AddRange(new Control[] { menu, _layoutChoice, save, reset, _lockLayoutButton, snap, settings });
+            _workspaceStatusLabel = new Label
+            {
+                Name = "lblWorkspaceStatus", AccessibleName = "Application status",
+                Text = "Ready", AutoSize = true, Anchor = AnchorStyles.Left,
+                TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false,
+                ForeColor = Color.FromArgb(150, 220, 255), Margin = new Padding(12, 0, 3, 0)
+            };
+            toolbar.Controls.AddRange(new Control[] { menu, _layoutChoice, save, reset, _lockLayoutButton, snap, settings, _workspaceStatusLabel });
             return toolbar;
         }
 

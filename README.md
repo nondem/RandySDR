@@ -52,6 +52,7 @@ Screening is heuristic: speech-like audio, digital signals, or transmissions tha
 - Narrow or short cards scroll as needed without retaining the old oversized content width. Existing saved card positions and sizes are preserved; choose **Reset to Default** to start a fresh arrangement.
 - Frequency digits use Consolas on a dark background. The status bar shows connection state and retune progress during scans.
 - **Robot Settings** dialog (toolbar button) configures Ollama, Whisper, recording, retention, early skip, and triage thresholds.
+- The workspace toolbar ends with an application status label, initially **Ready**. It is reserved for future event and operating-mode reporting; existing status messages remain in the bottom status bar. Update `_workspaceStatusLabel.Text` on the UI thread to change it.
 
 Layout regression checks: `dotnet run --project Tests\PanelResizeChecks\PanelResizeChecks.csproj -- --dashboard-only`. These check compact control placement, wrapping and scrolling, plus dashboard resizing and saved layouts.
 
