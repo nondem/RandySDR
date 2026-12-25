@@ -3,6 +3,43 @@ namespace RandySDR
 {
     public partial class Form1
     {
+        private void SpectrumFrequencyTuneRequested(object? sender, FrequencyTuneEventArgs e)
+        {
+            if (_operatingMode != OperatingMode.Manual || !numFrequency.Enabled) return;
+            long hz = e.Exact || !_autoStep.Checked ? e.FrequencyHz : SnapManualFrequency(e.FrequencyHz);
+            _tuningFromSpectrum = true;
+            try
+            {
+                TuneManualFrequency(hz);
+                picSpectrum.SetTunedFrequency((double)numFrequency.Value * 1e6, !picSpectrum.CenterOnClick);
+            }
+            finally { _tuningFromSpectrum = false; }
+        }
+
+        private long SnapManualFrequency(long hz)
+        {
+            double mhz = hz / 1e6;
+            var selected = _lstPresets.CheckedPresetIndices.Select(i => ScanPresets[i])
+                .Where(p => mhz >= p.Start && mhz <= p.Stop).ToArray();
+            if (selected.Length == 0 && _lstPresets.CheckedPresetIndices.Count == 0 &&
+                _scanSettings.StepKHz > 0 && double.IsFinite(_scanSettings.StepKHz) &&
+                mhz >= _scanSettings.StartMHz && mhz <= _scanSettings.StopMHz)
+            {
+                double stepHz = _scanSettings.StepKHz * 1000;
+                double originHz = _scanSettings.StartMHz * 1e6;
+                return (long)Math.Round(originHz + Math.Round((hz - originHz) / stepHz,
+                    MidpointRounding.AwayFromZero) * stepHz, MidpointRounding.AwayFromZero);
+            }
+            var band = selected.Length > 0 ? selected[0]
+                : ScanPresets.Skip(1).FirstOrDefault(p => mhz >= p.Start && mhz <= p.Stop);
+            if (band.Start == CbChannels.StartHz / 1e6 && band.Stop == CbChannels.StopHz / 1e6)
+                return CbChannels.FrequenciesHz.MinBy(channel => Math.Abs(channel - hz));
+            double step = band.Step > 0 ? band.Step * 1000 : _frequencyTape.StepHz;
+            double origin = band.Step > 0 ? band.Start * 1e6 : 0;
+            return (long)Math.Round(origin + Math.Round((hz - origin) / step, MidpointRounding.AwayFromZero) * step,
+                MidpointRounding.AwayFromZero);
+        }
+
         private void SpectrumTimer_Tick(object? sender, EventArgs e)
         {
             if (_spectrum == null || !chkSpectrumEnabled.Checked || _scanMuted)

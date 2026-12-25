@@ -15,10 +15,14 @@ internal static class Program
 #pragma warning disable WFO5001
         Application.SetColorMode(SystemColorMode.Dark);
 #pragma warning restore WFO5001
-        if (args.Contains("--content-layout-only"))
+        if (args.Contains("--manual-tuning-only"))
         {
-            CheckCompactPanelContents();
-            Console.WriteLine("Compact panel content checks passed.");
+            ManualTuningChecks.Run();
+            return;
+        }
+        if (args.Contains("--preset-layout-only") || args.Contains("--dashboard-only") || args.Contains("--content-layout-only"))
+        {
+            PresetLayoutChecks.Run();
             return;
         }
         if (args.Contains("--gain-only"))
@@ -35,7 +39,6 @@ internal static class Program
             Console.WriteLine("Live scan range and mode checks passed.");
             return;
         }
-        CheckCompactPanelContents();
         if (!args.Contains("--dashboard-only"))
         {
             CheckGainControls();
@@ -46,6 +49,11 @@ internal static class Program
             CheckRobotScanModes();
             if (Environment.GetEnvironmentVariable("RANDYSDR_HARDWARE_CHECK") == "1")
                 CheckRealDeviceOpening();
+        }
+        if (!args.Contains("--legacy-dashboard"))
+        {
+            PresetLayoutChecks.Run();
+            return;
         }
         string directory = Path.Combine(Path.GetTempPath(), "RandySDR-dashboard-check-" + Guid.NewGuid());
         Directory.CreateDirectory(directory);
@@ -477,6 +485,7 @@ internal static class Program
             Call(form, "UpdateControlsState", true);
             Field<Button>(form, "btnStop").Enabled = true;
             var pipeline = Field<ReceiverPipeline>(form, "_pipeline");
+            Field<CheckBox>(form, "_chkLog").Checked = false;
             var automatic = Field<CheckBox>(form, "_chkAutoMode");
             var am = Field<RadioButton>(form, "rdoDemodAm");
             var wideFm = Field<RadioButton>(form, "rdoDemodWideFm");
@@ -599,8 +608,7 @@ internal static class Program
         }
         finally
         {
-            foreach (string file in Directory.GetFiles(directory)) File.Delete(file);
-            Directory.Delete(directory);
+            Directory.Delete(directory, true);
         }
     }
 
@@ -614,6 +622,7 @@ internal static class Program
             {
                 var pipeline = new ReceiverPipeline(2_400_000);
                 SetField(form, "_pipeline", pipeline);
+                Field<CheckBox>(form, "_chkLog").Checked = false;
                 var robot = Field<RobotController>(form, "_robot");
                 robot.Config.RecordClips = true;
                 robot.Config.EarlySkip = true;
@@ -995,7 +1004,7 @@ internal static class Program
     }
 
     private static CardGroupBox FindCard(Form1 form, string name) =>
-        Field<Panel>(form, "_workspace").Controls.OfType<CardGroupBox>().Single(c => c.Name == name);
+        (CardGroupBox)form.Controls.Find(name, true).Single();
 
     private static T Field<T>(object instance, string name) =>
         (T)instance.GetType().GetField(name, PrivateInstance)!.GetValue(instance)!;

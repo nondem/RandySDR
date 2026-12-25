@@ -3,6 +3,15 @@ namespace RandySDR
 {
     public partial class Form1
     {
+        private bool _tuningFromSpectrum;
+
+        private void TuneManualFrequency(long hz)
+        {
+            if (_operatingMode != OperatingMode.Manual || !numFrequency.Enabled) return;
+            numFrequency.Value = Math.Clamp(hz / 1_000_000m, numFrequency.Minimum,
+                Math.Min(numFrequency.Maximum, uint.MaxValue / 1_000_000m));
+        }
+
         /// <summary>Retune the radio and discard stale I/Q and audio from the previous frequency.</summary>
         private void RetuneRadio(uint hz)
         {
@@ -15,6 +24,9 @@ namespace RandySDR
         {
             uint newFreq = (uint)(numFrequency.Value * 1_000_000);
             RetuneRadio(newFreq);
+            if (_frequencyTape != null && _frequencyTape.FrequencyHz != newFreq)
+                _frequencyTape.FrequencyHz = newFreq;
+            picSpectrum.SetTunedFrequency(newFreq, _tuningFromSpectrum && !picSpectrum.CenterOnClick);
             lblFreqDisplay.Text = $"{numFrequency.Value:F3}";
 
             if (_sdr != null && !_sdr.IsTestMode)
@@ -120,7 +132,11 @@ namespace RandySDR
         private void btnScan_Click(object sender, EventArgs e)
         {
             if (_scanner is { State: not ScanState.Idle }) StopScan();
-            else ToggleScan(false);
+            else
+            {
+                SwitchMode(OperatingMode.Scan);
+                ToggleScan(false);
+            }
         }
 
         private void rdoSamplingMode_CheckedChanged(object sender, EventArgs e)

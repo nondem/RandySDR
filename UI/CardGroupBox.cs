@@ -71,6 +71,8 @@ namespace RandySDR
         }
 
         private bool _userCollapsed;
+        [Browsable(false), DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+        public bool CollapseEnabled { get; set; } = true;
         private Point? _headerMouseDown;
         private bool _dragStarted;
         private bool? _dropBefore;
@@ -118,7 +120,7 @@ namespace RandySDR
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left || e.Y > HeaderHeight) return;
+            if (!CollapseEnabled || e.Button != MouseButtons.Left || e.Y > HeaderHeight) return;
             _headerMouseDown = e.Location;
             _dragStarted = false;
         }
@@ -146,7 +148,7 @@ namespace RandySDR
                     HeaderDragStarted?.Invoke(this, EventArgs.Empty);
                 }
             }
-            Cursor = e.Y <= HeaderHeight ? Cursors.Hand : Cursors.Default;
+            Cursor = CollapseEnabled && e.Y <= HeaderHeight ? Cursors.Hand : Cursors.Default;
         }
 
         /// <summary>Optional pill text at the right of the header; defaults to ACTIVE / INACTIVE.</summary>
@@ -194,13 +196,15 @@ namespace RandySDR
             using (var bar = new SolidBrush(barColor)) g.FillRectangle(bar, 10, 5, 4, Font.Height);
             int textX = 18;
             {
-                // fold chevron: right-pointing when collapsed, down-pointing when open
-                int cy = 5 + Font.Height / 2;
-                var tri = Collapsed
-                    ? new[] { new Point(20, cy - 5), new Point(20, cy + 5), new Point(27, cy) }
-                    : new[] { new Point(19, cy - 3), new Point(29, cy - 3), new Point(24, cy + 4) };
-                using (var tb = new SolidBrush(_active ? AccentColor : InactiveTextColor)) g.FillPolygon(tb, tri);
-                textX = 36;
+                if (CollapseEnabled)
+                {
+                    int cy = 5 + Font.Height / 2;
+                    var tri = Collapsed
+                        ? new[] { new Point(20, cy - 5), new Point(20, cy + 5), new Point(27, cy) }
+                        : new[] { new Point(19, cy - 3), new Point(29, cy - 3), new Point(24, cy + 4) };
+                    using (var tb = new SolidBrush(_active ? AccentColor : InactiveTextColor)) g.FillPolygon(tb, tri);
+                    textX = 36;
+                }
             }
             TextRenderer.DrawText(g, Text, Font, new Point(textX, 3), _active ? ActiveTextColor : InactiveTextColor, TextFormatFlags.NoPadding);
 

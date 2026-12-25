@@ -24,6 +24,7 @@ namespace RandySDR
             InitializeControls();
             BuildMainLayout();
             BuildScannerPanel();
+            InitializePresetLayouts();
             ApplyVisualPolish();
             btnClose.EnabledChanged += (_, _) => UpdateCardStates();
             btnStop.EnabledChanged += (_, _) => UpdateCardStates();
@@ -138,6 +139,7 @@ namespace RandySDR
             btnScan.Enabled = deviceOpen;
             btnDiagnostics.Enabled = deviceOpen;
 
+            if (_frequencyTape != null) _frequencyTape.Enabled = deviceOpen;
             numFrequency.Enabled = deviceOpen;
             numSampleRate.Enabled = deviceOpen;
             numPpm.Enabled = deviceOpen;

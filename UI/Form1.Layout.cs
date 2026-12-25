@@ -2,31 +2,27 @@ using System.Text.Json;
 
 namespace RandySDR
 {
+    public enum OperatingMode { Scan, Manual }
+
     public partial class Form1
     {
         private Panel _workspaceScroll = null!;
-        private Panel _workspace = null!;
-        private readonly Dictionary<CardGroupBox, int> _cardHeights = new();
-        private readonly Dictionary<CardGroupBox, int> _minimumCardHeights = new();
-        private readonly Dictionary<CardGroupBox, int> _cardSpans = new();
-        private readonly Dictionary<CardGroupBox, CardResizeGrip> _resizeGrips = new();
-        private readonly HashSet<CardGroupBox> _wideCards = new();
-        private readonly List<CardGroupBox> _defaultCards = new();
-        private CardGroupBox? _dropTarget;
-        private CardGroupBox? _draggedCard;
-        private Label _dragHint = null!;
-        private readonly Panel[] _dropOutline = new Panel[4];
-        private readonly System.Windows.Forms.Timer _dragScrollTimer = new() { Interval = 100 };
-        private Point? _lastDragScreenPoint;
-        private Button _btnResizeMode = null!;
-        private bool _resizeModeEnabled;
+        private SplitContainer _workspace = null!;
+        private Panel _scanRegion = null!, _manualRegion = null!;
+        private Panel _radioViewport = null!;
+        private TabPage _scanRadioPage = null!;
+        private TableLayoutPanel _manualGrid = null!;
+        private RadioButton _scanModeButton = null!, _manualModeButton = null!;
+        private FrequencyTapeControl _frequencyTape = null!;
+        private CheckBox _autoStep = null!, _centerOnClick = null!;
+        private Label _workspaceStatusLabel = null!;
+        private OperatingMode _operatingMode = OperatingMode.Scan;
+        private DashboardLayout _presetLayout = new();
+        private bool _changingMode;
+        private bool _layoutReady;
         private readonly string? _layoutDirectory;
         private string LayoutDirectory => _layoutDirectory ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RandySDR");
-        private string CustomSizesFilePath => Path.Combine(LayoutDirectory, "panel-sizes.json");
-        private const string DefaultDragHint = "Drag a card header to move it; click to collapse or expand.";
-
-        private string LayoutFilePath => Path.Combine(LayoutDirectory, "panel-layout.json");
 
         private void BuildMainLayout()
         {
@@ -36,15 +32,23 @@ namespace RandySDR
 
             var toolbar = CreateWorkspaceToolbar();
             _workspaceScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(6) };
-            _workspace = new Panel
+            _workspace = new SplitContainer
             {
-                AutoSize = false,
-                AllowDrop = true,
-                Margin = Padding.Empty
+                Name = "presetSplitter", Orientation = Orientation.Horizontal,
+                Size = new Size(1100, 700), SplitterWidth = 6, SplitterDistance = 280,
+                Panel1MinSize = 200, Panel2MinSize = 300
             };
             _workspaceScroll.Controls.Add(_workspace);
             _workspaceScroll.ClientSizeChanged += (_, _) => SizeWorkspace();
-
+            _workspace.SplitterMoved += (_, _) =>
+            {
+                if (!_layoutReady || _changingMode) return;
+                SetModeDistance(_workspace.SplitterDistance * 96 / DeviceDpi);
+                _changingMode = true;
+                try { ApplyModeDistance(); }
+                finally { _changingMode = false; }
+                SavePresetLayout();
+            };
             BuildRadioCards();
             lblStatus.Dock = DockStyle.Bottom;
             lblStatus.AutoSize = false;
@@ -52,7 +56,47 @@ namespace RandySDR
             Controls.Add(_workspaceScroll);
             Controls.Add(toolbar);
             Controls.Add(lblStatus);
+            Controls.SetChildIndex(_workspaceScroll, 0);
+            Controls.SetChildIndex(toolbar, 1);
+            Controls.SetChildIndex(lblStatus, 2);
             ResumeLayout(true);
+        }
+
+        private FlowLayoutPanel CreateWorkspaceToolbar()
+        {
+            var toolbar = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top, AutoSize = true, WrapContents = true, Padding = new Padding(6)
+            };
+            var modes = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+            _scanModeButton = new RadioButton
+            {
+                Name = "modeScan", Text = "Scan", Appearance = Appearance.Button,
+                AutoSize = true, Checked = true, AccessibleName = "Scan mode"
+            };
+            _manualModeButton = new RadioButton
+            {
+                Name = "modeManual", Text = "Manual", Appearance = Appearance.Button,
+                AutoSize = true, AccessibleName = "Manual mode"
+            };
+            _scanModeButton.CheckedChanged += (_, _) => { if (_scanModeButton.Checked) SwitchMode(OperatingMode.Scan); };
+            _manualModeButton.CheckedChanged += (_, _) => { if (_manualModeButton.Checked) SwitchMode(OperatingMode.Manual); };
+            modes.Controls.AddRange(new Control[] { _scanModeButton, _manualModeButton });
+            var reset = new Button { Name = "resetLayout", Text = "Reset Layout", AutoSize = true };
+            reset.Click += (_, _) => ResetModeLayout();
+            var settings = new Button { Text = "Settings...", AutoSize = true };
+            settings.Click += (_, _) => OpenRobotSettings();
+            _autoStep = new CheckBox { Name = "autoStep", Text = "Auto-Step", AutoSize = true, Checked = true };
+            _centerOnClick = new CheckBox { Name = "centerOnClick", Text = "Center on click", AutoSize = true };
+            _centerOnClick.CheckedChanged += (_, _) => picSpectrum.CenterOnClick = _centerOnClick.Checked;
+            _workspaceStatusLabel = new Label
+            {
+                Name = "lblWorkspaceStatus", AccessibleName = "Application status",
+                Text = "Device closed", AutoSize = true, Anchor = AnchorStyles.Left,
+                ForeColor = Color.FromArgb(150, 220, 255), Margin = new Padding(12, 0, 3, 0)
+            };
+            toolbar.Controls.AddRange(new Control[] { modes, reset, settings, _autoStep, _centerOnClick, _workspaceStatusLabel });
+            return toolbar;
         }
 
         private void BuildRadioCards()
@@ -62,16 +106,13 @@ namespace RandySDR
             groupBox1.Controls.Clear();
             groupBox1.Text = "Radio";
             groupBox1.Padding = new Padding(10, 4, 10, 6);
-            var buttons = new[] { btnOpen, btnClose, btnStart, btnStop };
-            for (int i = 0; i < buttons.Length; i++)
+            foreach (var button in new[] { btnOpen, btnClose, btnStart, btnStop })
             {
-                buttons[i].AutoSize = true;
-                buttons[i].AutoSizeMode = AutoSizeMode.GrowAndShrink;
-                device.Controls.Add(buttons[i]);
+                button.AutoSize = true;
+                button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                device.Controls.Add(button);
             }
-
             groupBox2.Controls.Remove(label1);
-            numFrequency.Location = new Point(4, 4);
             numFrequency.Margin = Padding.Empty;
             numFrequency.Width = Math.Max(numFrequency.MinimumSize.Width,
                 numFrequency.Controls.Cast<Control>().Max(control => control.Right) + 4);
@@ -80,133 +121,74 @@ namespace RandySDR
             numFrequency.BackColor = groupBox1.BackColor;
             groupBox1.BackColorChanged += (_, _) => numFrequency.BackColor = groupBox1.BackColor;
 
-            trackTunerGain.MinimumSize = new Size(140, 32);
-            trackTunerGain.AutoSize = false;
-            trackTunerGain.Height = 32;
-            trackTunerGain.Width = 140;
-            trackTunerGain.Dock = DockStyle.None;
-            trackRxBandwidth.MinimumSize = new Size(140, 32);
-            trackRxBandwidth.AutoSize = false;
-            trackRxBandwidth.Height = 32;
-            trackRxBandwidth.Width = 140;
-            trackRxBandwidth.Dock = DockStyle.None;
-            var tuner = CompactRow(chkTunerAGC, trackTunerGain, lblTunerGain);
-            var input = CompactRow(lblRxBandwidth, trackRxBandwidth);
-            var sampling = CompactRow(rdoQuadrature, rdoDirectSamplingI, rdoDirectSamplingQ);
-            var gain = VerticalRows(tuner, CompactRow(chkRtlAGC, chkOffsetTuning, lblClip), input, sampling);
-
-            var modes = CompactRow(rdoDemodAm, rdoDemodWideFm, rdoDemodNarrowFm,
-                rdoDemodUsb, rdoDemodLsb, rdoDemodRaw, rdoDemodCw);
-            var demodulation = VerticalRows(modes, CompactRow(chkDeEmphasis, lblFreqOffset));
+            foreach (var track in new[] { trackTunerGain, trackRxBandwidth })
+            {
+                track.MinimumSize = new Size(140, 32);
+                track.AutoSize = false;
+                track.Size = new Size(140, 32);
+                track.Dock = DockStyle.None;
+            }
+            var gain = VerticalRows(CompactRow(chkTunerAGC, trackTunerGain, lblTunerGain),
+                CompactRow(chkRtlAGC, chkOffsetTuning, lblClip),
+                CompactRow(lblRxBandwidth, trackRxBandwidth),
+                CompactRow(rdoQuadrature, rdoDirectSamplingI, rdoDirectSamplingQ));
+            var demodulation = VerticalRows(CompactRow(rdoDemodAm, rdoDemodWideFm, rdoDemodNarrowFm,
+                rdoDemodUsb, rdoDemodLsb, rdoDemodRaw, rdoDemodCw), CompactRow(chkDeEmphasis, lblFreqOffset));
 
             BuildAudioPanel();
             BuildSpectrumCard();
-
-            var advanced = BuildAdvancedControls();
+            var advanced = VerticalRows(FieldRow((label2, numSampleRate), (labelBandwidth, numTunerBandwidth)),
+                CompactRow(label3, numPpm, btnPpm0, btnPpmMinus50, btnPpmPlus50, btnPpmHelp),
+                CompactRow(btnDiagnostics, btnScan, chkSwapIQ, chkInvertDemod));
             var sections = new RadioSectionsLayout
             {
-                AutoSize = true,
-                ColumnCount = 2,
-                RowCount = 4,
-                Margin = Padding.Empty,
-                Padding = Padding.Empty,
-                BackColor = groupBox1.BackColor
+                AutoSize = true, ColumnCount = 2, RowCount = 4,
+                Dock = DockStyle.Top, Margin = Padding.Empty, Padding = Padding.Empty, BackColor = groupBox1.BackColor
             };
-            sections.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
-            sections.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
-            for (int i = 0; i < sections.RowCount; i++)
-                sections.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
-
+            sections.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            sections.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            for (int i = 0; i < sections.RowCount; i++) sections.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
             AddRadioSection(sections, "Device & Control", device, 0, 0, 2);
-            AddRadioSection(sections, "Audio & Signal", groupBoxAudio.Controls[0], 0, 1);
-            AddRadioSection(sections, "Tuning", CompactRow(numFrequency), 1, 1);
+            AddRadioSection(sections, "Audio & Signal", groupBoxAudio.Controls[0], 0, 1, 2);
             AddRadioSection(sections, "Demodulation Mode", demodulation, 0, 2, 2);
             AddRadioSection(sections, "Gain & Input", gain, 0, 3);
             AddRadioSection(sections, "Advanced Tuning", advanced, 1, 3);
-
             groupBox1.Controls.Add(sections);
-            int height = sections.GetPreferredSize(new Size(900, 0)).Height
-                + groupBox1.HeaderHeight + groupBox1.Padding.Vertical;
-            AddWorkspaceCard(groupBox1, "radio", height);
-            AddWorkspaceCard(groupBox6, "spectrum", Math.Max(groupBox6.Height, 350));
-            _wideCards.UnionWith(new[] { groupBox1, groupBox6 });
-
+            AddWorkspaceCard(groupBox1, "radio", 600);
+            AddWorkspaceCard(groupBox6, "spectrum", 350);
         }
 
         private static void AddRadioSection(TableLayoutPanel layout, string title, Control content, int column, int row, int columnSpan = 1)
         {
             var section = new TableLayoutPanel
             {
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 1,
-                RowCount = 2,
-                Dock = DockStyle.Fill,
-                Margin = new Padding(3),
-                Padding = new Padding(6, 4, 6, 3),
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 2,
+                Dock = DockStyle.Fill, Margin = new Padding(3), Padding = new Padding(6, 4, 6, 3),
                 BackColor = CardGroupBox.CardColor
             };
             section.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             section.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             section.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            var heading = new Label
+            section.Controls.Add(new Label
             {
-                Text = title,
-                AutoSize = true,
-                ForeColor = CardGroupBox.AccentColor,
-                Font = new Font("Segoe UI Semibold", 9f),
-                Margin = new Padding(0, 0, 0, 2),
-                BackColor = section.BackColor,
-                UseMnemonic = false
-            };
+                Text = title, AutoSize = true, ForeColor = CardGroupBox.AccentColor,
+                Font = new Font("Segoe UI Semibold", 9f), Margin = new Padding(0, 0, 0, 2),
+                BackColor = section.BackColor, UseMnemonic = false
+            }, 0, 0);
             content.Dock = DockStyle.None;
             content.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             content.Margin = Padding.Empty;
-            section.Controls.Add(heading, 0, 0);
             section.Controls.Add(content, 0, 1);
             layout.Controls.Add(section, column, row);
-            if (columnSpan > 1)
-                layout.SetColumnSpan(section, columnSpan);
-        }
-
-        private void BtnResizeMode_Click(object? sender, EventArgs e)
-        {
-            _resizeModeEnabled = !_resizeModeEnabled;
-            _btnResizeMode.Text = _resizeModeEnabled ? "Custom resize: ON" : "Custom resize: OFF";
-            _btnResizeMode.BackColor = _resizeModeEnabled ? Color.FromArgb(30, 120, 70) : Color.FromArgb(50, 70, 90);
-
-            foreach (var pair in _resizeGrips)
-            {
-                pair.Value.Visible = _resizeModeEnabled && !pair.Key.Collapsed;
-                pair.Value.BringToFront();
-            }
-            UpdateDragHint();
-        }
-
-        private void UpdateDragHint()
-        {
-            _dragHint.Text = _resizeModeEnabled
-                ? "Drag a panel's lower-right grip to resize; widths snap to columns. Click headers to collapse."
-                : DefaultDragHint;
-        }
-
-        private Control BuildAdvancedControls()
-        {
-            var rate = FieldRow((label2, numSampleRate), (labelBandwidth, numTunerBandwidth));
-            var ppm = CompactRow(label3, numPpm, btnPpm0, btnPpmMinus50, btnPpmPlus50, btnPpmHelp);
-            var actions = CompactRow(btnDiagnostics, btnScan, chkSwapIQ, chkInvertDemod);
-            return VerticalRows(rate, ppm, actions);
+            if (columnSpan > 1) layout.SetColumnSpan(section, columnSpan);
         }
 
         private static FlowLayoutPanel VerticalRows(params Control[] rows)
         {
             var column = new FlowLayoutPanel
             {
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                FlowDirection = FlowDirection.TopDown,
-                WrapContents = false,
-                Margin = Padding.Empty
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty
             };
             foreach (var row in rows)
             {
@@ -241,344 +223,203 @@ namespace RandySDR
             groupBox6.Controls.Add(content);
         }
 
-        private void AddWorkspaceCard(CardGroupBox card, string id, int height)
+        private static void AddWorkspaceCard(CardGroupBox card, string id, int height)
         {
             card.Name = id;
+            card.CollapseEnabled = false;
             card.Dock = DockStyle.None;
+            card.Location = Point.Empty;
             card.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             card.AutoSize = false;
-            card.Margin = new Padding(4);
-            _cardHeights.Add(card, height);
-            _minimumCardHeights.Add(card, height);
-            _defaultCards.Add(card);
+            card.Margin = Padding.Empty;
             card.Height = height;
-            _workspace.Controls.Add(card);
         }
 
-        private void RegisterDropSurfaceTree(Control control)
+        private void InitializePresetLayouts()
         {
-            control.AllowDrop = true;
-            RegisterDropSurface(control);
-            foreach (Control child in control.Controls) RegisterDropSurfaceTree(child);
+            var store = new DashboardLayoutStore(LayoutDirectory);
+            if (store.Exists)
+            {
+                try { _presetLayout = store.Load(); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+                {
+                    MessageBox.Show(this, $"Could not load layout: {ex.Message}", "Layout",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+
+            groupBox6.Dock = DockStyle.Fill;
+            _workspace.Panel1.Controls.Add(groupBox6);
+            var left = new TabControl { Dock = DockStyle.Fill, Name = "scanControls" };
+            AddCardTab(left, "Control", _cardControl, 560, 230);
+            AddCardTab(left, "Range", _cardRange, 600, 450);
+            AddCardTab(left, "Detection", _cardDetect, 600, 270);
+            AddCardTab(left, "Behaviour", _cardBehave, 600, 220);
+            AddCardTab(left, "Lockouts", _cardLock, 600, 250);
+            _scanRadioPage = new TabPage("Radio") { BackColor = CardGroupBox.CardColor };
+            left.TabPages.Add(_scanRadioPage);
+            var results = new TabControl { Dock = DockStyle.Fill, Name = "scanResults" };
+            AddCardTab(results, "Hits / Log", _cardLog, 600, 260);
+            AddCardTab(results, "Activity", _cardGraph, 600, 320);
+            var scanGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2 };
+            scanGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
+            scanGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
+            scanGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            scanGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            scanGrid.Controls.Add(left, 0, 0);
+            scanGrid.SetRowSpan(left, 2);
+            scanGrid.Controls.Add(results, 1, 0);
+            scanGrid.Controls.Add(ScrollableCard(_cardRobot, 600, 480), 1, 1);
+            _scanRegion = new Panel { Dock = DockStyle.Fill, Name = "scanRegion" };
+            _scanRegion.Controls.Add(scanGrid);
+
+            _manualGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+            _manualGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            _manualGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            _manualGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            _frequencyTape = new FrequencyTapeControl(numFrequency)
+            {
+                Dock = DockStyle.Top,
+                MinimumHz = (long)(numFrequency.Minimum * 1_000_000),
+                MaximumHz = (long)Math.Min(uint.MaxValue, numFrequency.Maximum * 1_000_000),
+                FrequencyHz = (long)(numFrequency.Value * 1_000_000),
+                Enabled = numFrequency.Enabled
+            };
+            _frequencyTape.ValueChanged += (_, _) => TuneManualFrequency(_frequencyTape.FrequencyHz);
+            picSpectrum.SetTunedFrequency(_frequencyTape.FrequencyHz);
+            picSpectrum.FrequencyTuneRequested += SpectrumFrequencyTuneRequested;
+            var tapeScroll = new Panel
+            {
+                Dock = DockStyle.Fill, AutoScroll = true,
+                MinimumSize = new Size(0, _frequencyTape.GetPreferredSize(Size.Empty).Height
+                    + SystemInformation.HorizontalScrollBarHeight)
+            };
+            tapeScroll.Controls.Add(_frequencyTape);
+            _manualGrid.Controls.Add(tapeScroll, 0, 0);
+            _radioViewport = ScrollableCard(groupBox1, 1000, 600);
+            _manualRegion = new Panel { Dock = DockStyle.Fill, Name = "manualRegion" };
+            _manualRegion.Controls.Add(_manualGrid);
+            _workspace.Panel2.Controls.Add(_manualRegion);
+            _workspace.Panel2.Controls.Add(_scanRegion);
+            SizeWorkspace();
+            _layoutReady = true;
+            SwitchMode(OperatingMode.Scan);
         }
 
-        private void RegisterDropSurface(Control control)
+        private static void AddCardTab(TabControl tabs, string title, CardGroupBox card, int width, int height)
         {
-            control.DragEnter += WorkspaceDragEnter;
-            control.DragOver += WorkspaceDragOver;
-            control.DragLeave += WorkspaceDragLeave;
-            control.DragDrop += WorkspaceDragDrop;
+            var page = new TabPage(title) { BackColor = CardGroupBox.CardColor };
+            page.Controls.Add(ScrollableCard(card, width, height));
+            tabs.TabPages.Add(page);
         }
 
-        private List<CardGroupBox> OrderedCards() => _workspace.Controls.OfType<CardGroupBox>().ToList();
-
-        private (int Available, int Columns, int WideWidth) WorkspaceMetrics()
+        private static Panel ScrollableCard(CardGroupBox card, int minimumWidth, int minimumHeight)
         {
-            int minimum = 450;
-            int wideWidth = Math.Max(numFrequency.Width + 32, 900);
-            int available = Math.Max(wideWidth + 8, _workspaceScroll.ClientSize.Width - _workspaceScroll.Padding.Horizontal
-                - SystemInformation.VerticalScrollBarWidth);
-            return (available, Math.Max(1, available / (minimum + 8)), wideWidth);
+            var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+            card.Location = Point.Empty;
+            viewport.Controls.Add(card);
+            void ResizeCard()
+            {
+                int width = Math.Max(minimumWidth, viewport.ClientSize.Width - SystemInformation.VerticalScrollBarWidth);
+                int height = minimumHeight;
+                if (card.Controls.Count == 1 && card.Controls[0].AutoSize)
+                    height = Math.Max(height, card.Controls[0].GetPreferredSize(new Size(width - card.Padding.Horizontal, 0)).Height
+                        + card.HeaderHeight + card.Padding.Vertical);
+                card.Size = new Size(width, Math.Max(height, viewport.ClientSize.Height - SystemInformation.HorizontalScrollBarHeight));
+            }
+            viewport.ClientSizeChanged += (_, _) => ResizeCard();
+            ResizeCard();
+            return viewport;
         }
 
-        private List<PanelLayoutPlacement<CardGroupBox>> CalculatePlacements(IReadOnlyList<CardGroupBox> cards)
+        private void SwitchMode(OperatingMode mode)
         {
-            var (available, columns, wideWidth) = WorkspaceMetrics();
-            var items = cards.Select(card => new PanelLayoutItem<CardGroupBox>(
-                card, card.Height, card.Margin, _wideCards.Contains(card),
-                _cardSpans.GetValueOrDefault(card))).ToList();
-            return PanelLayoutEngine.Calculate(items, available, columns, wideWidth);
+            if (!_layoutReady || _changingMode) return;
+            if (mode == OperatingMode.Manual && _operatingMode != OperatingMode.Manual)
+            {
+                StopScan();
+                _robotTimer.Stop();
+            }
+            _changingMode = true;
+            try
+            {
+                _operatingMode = mode;
+                _scanModeButton.Checked = mode == OperatingMode.Scan;
+                _manualModeButton.Checked = mode == OperatingMode.Manual;
+                if (mode == OperatingMode.Scan) _scanRadioPage.Controls.Add(_radioViewport);
+                else _manualGrid.Controls.Add(_radioViewport, 0, 1);
+                _scanRegion.Visible = mode == OperatingMode.Scan;
+                _manualRegion.Visible = mode == OperatingMode.Manual;
+                _autoStep.Visible = _centerOnClick.Visible = mode == OperatingMode.Manual;
+                if (mode == OperatingMode.Scan) _robotTimer.Start();
+                ApplyModeDistance();
+            }
+            finally { _changingMode = false; }
         }
 
         private void SizeWorkspace()
         {
-            if (_workspace == null || _defaultCards.Count == 0) return;
-            if (_dashboardReady)
-            {
-                UpdateDashboardExtent();
-                return;
-            }
-            var (available, _, _) = WorkspaceMetrics();
-            _workspace.SuspendLayout();
-            _workspace.Width = available;
-            var placements = CalculatePlacements(OrderedCards());
-            foreach (var placement in placements)
-            {
-                placement.Card.Bounds = placement.Bounds;
-            }
-            _workspace.Height = placements.Max(p => p.Bounds.Bottom + p.Card.Margin.Bottom);
-            _workspace.ResumeLayout(true);
-        }
-
-        private void DragCard(CardGroupBox card)
-        {
-            _draggedCard = card;
-            _dragHint.Text = "Drag over a panel: gold marks before/after; blue shows the final position. Esc cancels.";
+            if (_workspace == null) return;
+            _changingMode = true;
             try
             {
-                card.DoDragDrop(card, DragDropEffects.Move);
+                _workspace.Size = new Size(Math.Max(1100, _workspaceScroll.ClientSize.Width - 12),
+                    Math.Max(700 * DeviceDpi / 96, _workspaceScroll.ClientSize.Height - 12));
+                if (_layoutReady) ApplyModeDistance();
             }
-            finally
-            {
-                _draggedCard = null;
-                _dragScrollTimer.Stop();
-                _lastDragScreenPoint = null;
-                ClearDropPreview();
-            }
+            finally { _changingMode = false; }
         }
 
-        private void WorkspaceDragEnter(object? sender, DragEventArgs e)
+        private void ApplyModeDistance()
         {
-            e.Effect = e.Data?.GetData(typeof(CardGroupBox)) is CardGroupBox card && card == _draggedCard
-                ? DragDropEffects.Move : DragDropEffects.None;
+            int saved = _operatingMode == OperatingMode.Scan ? _presetLayout.ScanSplitterDistance : _presetLayout.ManualSplitterDistance;
+            int desired = (saved > 0 ? DashboardLayoutStore.ClampDistance(saved) : DashboardLayoutStore.DefaultDistance)
+                * DeviceDpi / 96;
+            int maximum = Math.Min(DashboardLayoutStore.MaximumDistance * DeviceDpi / 96,
+                _workspace.Height - _workspace.SplitterWidth - _workspace.Panel2MinSize);
+            int minimum = Math.Min(maximum, Math.Max(_workspace.Panel1MinSize,
+                DashboardLayoutStore.MinimumDistance * DeviceDpi / 96));
+            _workspace.SplitterDistance = Math.Clamp(desired, minimum, maximum);
         }
 
-        private void WorkspaceDragOver(object? sender, DragEventArgs e)
+        private void SetModeDistance(int value)
         {
-            WorkspaceDragEnter(sender, e);
-            if (e.Effect == DragDropEffects.Move)
-            {
-                _lastDragScreenPoint = new Point(e.X, e.Y);
-                _dragScrollTimer.Start();
-                ShowDropPreview(_workspace.PointToClient(_lastDragScreenPoint.Value));
-            }
-            else
-                ClearDropPreview();
+            int distance = DashboardLayoutStore.ClampDistance(value);
+            if (_operatingMode == OperatingMode.Scan) _presetLayout.ScanSplitterDistance = distance;
+            else _presetLayout.ManualSplitterDistance = distance;
         }
 
-        private void WorkspaceDragLeave(object? sender, EventArgs e)
+        private void ResetModeLayout()
         {
-            if (!_workspaceScroll.ClientRectangle.Contains(_workspaceScroll.PointToClient(Cursor.Position)))
-            {
-                _dragScrollTimer.Stop();
-                _lastDragScreenPoint = null;
-                ClearDropPreview();
-            }
+            SetModeDistance(0);
+            _changingMode = true;
+            try { ApplyModeDistance(); }
+            finally { _changingMode = false; }
+            SavePresetLayout();
         }
 
-        private bool ScrollDuringDrag(Point screenPoint)
+        private void SavePresetLayout()
         {
-            var point = _workspaceScroll.PointToClient(screenPoint);
-            if (!_workspaceScroll.ClientRectangle.Contains(point)) return false;
-            int current = -_workspaceScroll.AutoScrollPosition.Y;
-            int step = Math.Max(20, Font.Height * 2);
-            int next = point.Y < 35 ? Math.Max(0, current - step)
-                : point.Y > _workspaceScroll.ClientSize.Height - 35 ? current + step : current;
-            if (next != current)
-                _workspaceScroll.AutoScrollPosition = new Point(-_workspaceScroll.AutoScrollPosition.X, next);
-            return -_workspaceScroll.AutoScrollPosition.Y != current;
-        }
-
-        private void ShowDropPreview(Point point)
-        {
-            if (_draggedCard == null) return;
-            var order = OrderedCards();
-            var current = order.Select(card => new PanelLayoutPlacement<CardGroupBox>(card, card.Bounds)).ToList();
-            var (target, before) = PanelLayoutEngine.FindInsertion(current, point);
-            var proposed = PanelLayoutEngine.Move(order, _draggedCard, target, before);
-            if (_dropTarget != null && _dropTarget != target) _dropTarget.DropBefore = null;
-            _dropTarget = target;
-            target.DropBefore = before;
-            bool unchanged = order.SequenceEqual(proposed);
-            _dragHint.Text = unchanged ? "Already in this position. Esc cancels."
-                : $"Drop {(before ? "before" : "after")} {target.Text}. Blue outline shows the final position; Esc cancels.";
-            if (unchanged)
-            {
-                foreach (var edge in _dropOutline) edge.Visible = false;
-                _workspace.Height = current.Max(p => p.Bounds.Bottom + p.Card.Margin.Bottom);
-                return;
-            }
-
-            var placements = CalculatePlacements(proposed);
-            _workspace.Height = Math.Max(current.Max(p => p.Bounds.Bottom + p.Card.Margin.Bottom),
-                placements.Max(p => p.Bounds.Bottom + p.Card.Margin.Bottom));
-            var bounds = placements.First(p => p.Card == _draggedCard).Bounds;
-            const int thickness = 4;
-            _dropOutline[0].Bounds = new Rectangle(bounds.Left, bounds.Top, bounds.Width, thickness);
-            _dropOutline[1].Bounds = new Rectangle(bounds.Left, bounds.Bottom - thickness, bounds.Width, thickness);
-            _dropOutline[2].Bounds = new Rectangle(bounds.Left, bounds.Top, thickness, bounds.Height);
-            _dropOutline[3].Bounds = new Rectangle(bounds.Right - thickness, bounds.Top, thickness, bounds.Height);
-            foreach (var edge in _dropOutline)
-            {
-                edge.Visible = true;
-                edge.BringToFront();
-            }
-        }
-
-        private void ClearDropPreview()
-        {
-            if (_dropTarget != null) _dropTarget.DropBefore = null;
-            _dropTarget = null;
-            foreach (var edge in _dropOutline)
-                if (edge != null) edge.Visible = false;
-            if (_workspace != null && _defaultCards.Count > 0)
-                _workspace.Height = OrderedCards().Max(card => card.Bottom + card.Margin.Bottom);
-            if (_dragHint != null) UpdateDragHint();
-        }
-
-        private void WorkspaceDragDrop(object? sender, DragEventArgs e)
-        {
-            if (e.Data?.GetData(typeof(CardGroupBox)) is not CardGroupBox card || card != _draggedCard) return;
-            var ordered = OrderedCards();
-            var current = ordered.Select(c => new PanelLayoutPlacement<CardGroupBox>(c, c.Bounds)).ToList();
-            var (target, before) = PanelLayoutEngine.FindInsertion(current, _workspace.PointToClient(new Point(e.X, e.Y)));
-            var proposed = PanelLayoutEngine.Move(ordered, card, target, before);
-            ClearDropPreview();
-            if (!ordered.SequenceEqual(proposed))
-            {
-                ApplyPanelOrder(proposed);
-                SavePanelOrder();
-            }
-        }
-
-        private void ApplyPanelOrder(IReadOnlyList<CardGroupBox> cards)
-        {
-            _workspace.SuspendLayout();
-            for (int i = 0; i < cards.Count; i++) _workspace.Controls.SetChildIndex(cards[i], i);
-            _workspace.ResumeLayout(true);
-            SizeWorkspace();
-        }
-
-        private void ResetPanelOrder()
-        {
-            ApplyPanelOrder(_defaultCards);
-            SavePanelOrder();
-        }
-
-        private void LoadPanelOrder()
-        {
-            try
-            {
-                if (File.Exists(LayoutFilePath))
-                {
-                    var ids = JsonSerializer.Deserialize<List<string>>(File.ReadAllText(LayoutFilePath))
-                        ?? throw new JsonException("The saved panel order is empty.");
-                    var cards = new List<CardGroupBox>();
-                    foreach (string id in ids)
-                    {
-                        var card = _defaultCards.Find(c => c.Name == id);
-                        if (card != null && !cards.Contains(card)) cards.Add(card);
-                    }
-                    cards.AddRange(_defaultCards.Where(c => !cards.Contains(c)));
-                    ApplyPanelOrder(cards);
-                }
-            }
+            try { new DashboardLayoutStore(LayoutDirectory).Save(_presetLayout); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             {
-                MessageBox.Show(this, $"Could not load panel order: {ex.Message}", "Panel layout",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-
-            LoadCustomSizes();
-        }
-
-        private sealed class SavedPanelSize
-        {
-            public int Height { get; set; }
-            public int Span { get; set; }
-        }
-
-        private void LoadCustomSizes()
-        {
-            try
-            {
-                if (!File.Exists(CustomSizesFilePath)) return;
-                var content = File.ReadAllText(CustomSizesFilePath);
-                Dictionary<string, SavedPanelSize> sizes;
-                
-                // Check for legacy format first (plain lines like "panel-name:height")
-                var trimmedContent = content.TrimStart();
-                if (trimmedContent.StartsWith('{'))
-                {
-                    // Modern JSON object format
-                    sizes = JsonSerializer.Deserialize<Dictionary<string, SavedPanelSize>>(content)
-                        ?? throw new JsonException("The saved panel sizes are empty.");
-                }
-                else if (trimmedContent.StartsWith('['))
-                {
-                    // Legacy array format
-                    var lines = JsonSerializer.Deserialize<List<string>>(content) ?? throw new JsonException("Empty sizes.");
-                    sizes = new Dictionary<string, SavedPanelSize>();
-                    foreach (string line in lines)
-                    {
-                        var parts = line.Split(':', 2);
-                        if (parts.Length != 2 || !int.TryParse(parts[1], out int height) || height <= 0)
-                            throw new JsonException("Invalid legacy panel size.");
-                        sizes[parts[0]] = new SavedPanelSize { Height = height * 96 / DeviceDpi };
-                    }
-                }
-                else
-                {
-                    // Legacy plain lines format (panel-name:height on each line)
-                    var lines = trimmedContent.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).ToList();
-                    sizes = new Dictionary<string, SavedPanelSize>();
-                    foreach (string line in lines)
-                    {
-                        var parts = line.Split(':', 2);
-                        if (parts.Length != 2 || !int.TryParse(parts[1], out int height) || height <= 0)
-                            throw new JsonException("Invalid legacy panel size.");
-                        sizes[parts[0]] = new SavedPanelSize { Height = height * 96 / DeviceDpi };
-                    }
-                }
-                
-                foreach (var card in OrderedCards())
-                {
-                    if (!sizes.TryGetValue(card.Name, out var saved)) continue;
-                    if (saved == null || saved.Height <= 0 || saved.Height > 4000 || saved.Span < 0 || saved.Span > 100)
-                        throw new JsonException($"Invalid size for {card.Name}.");
-                }
-                foreach (var card in OrderedCards())
-                {
-                    if (!sizes.TryGetValue(card.Name, out var saved)) continue;
-                    int height = Math.Max(_minimumCardHeights[card], saved.Height * DeviceDpi / 96);
-                    _cardHeights[card] = height;
-                    if (saved.Span > 0) _cardSpans[card] = saved.Span;
-                    if (!card.Collapsed) card.Height = height;
-                }
-                SizeWorkspace();
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-            {
-                var message = ex is JsonException 
-                    ? $"Could not parse custom sizes file: {ex.Message}\n\nThe file may be in an unsupported format."
-                    : $"Could not load custom sizes: {ex.Message}";
-                MessageBox.Show(this, message, "Layout",
+                MessageBox.Show(this, $"Could not save layout: {ex.Message}", "Layout",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
-        private void SaveCustomSizes()
+        private void UpdateWorkspaceStatus()
         {
-            try
-            {
-                var sizes = OrderedCards().ToDictionary(card => card.Name, card => new SavedPanelSize
-                {
-                    Height = Math.Max(1, _cardHeights[card] * 96 / DeviceDpi),
-                    Span = _cardSpans.GetValueOrDefault(card)
-                });
-                Directory.CreateDirectory(Path.GetDirectoryName(CustomSizesFilePath)!);
-                File.WriteAllText(CustomSizesFilePath, JsonSerializer.Serialize(sizes));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                MessageBox.Show(this, $"Could not save custom sizes: {ex.Message}", "Layout",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-        }
-
-        private void SavePanelOrder()
-        {
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(LayoutFilePath)!);
-                File.WriteAllText(LayoutFilePath, JsonSerializer.Serialize(
-                    OrderedCards().Select(c => c.Name).ToArray()));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                MessageBox.Show(this, $"Could not save panel order: {ex.Message}", "Panel layout",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+            if (_workspaceStatusLabel == null) return;
+            var scanner = _scanner;
+            bool locked = btnStop.Enabled && scanner?.State == ScanState.Locked;
+            _workspaceStatusLabel.ForeColor = locked ? Color.Red : Color.FromArgb(150, 220, 255);
+            _workspaceStatusLabel.Text = _deviceOpening ? "Opening device..."
+                : !btnClose.Enabled ? "Device closed"
+                : !btnStop.Enabled ? (_receiverStopped ? "Device stopped" : "Device opened")
+                : scanner is { State: ScanState.Locked } ? $"{(_robotScanActive ? "Robot scan" : "Scan")} | LOCK {scanner.LockedHz / 1e6:0.0000} MHz"
+                : scanner?.State == ScanState.Scanning ? (_robotScanActive ? "Robot scan running" : "Scanning")
+                : "Device started";
         }
 
         private void FitToScreen()
@@ -588,7 +429,6 @@ namespace RandySDR
             Height = Math.Min(Height, area.Height);
             Left = area.Left + (area.Width - Width) / 2;
             Top = area.Top + (area.Height - Height) / 2;
-            RestorePendingDashboard();
             SizeWorkspace();
         }
     }

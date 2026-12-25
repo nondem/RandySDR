@@ -1,0 +1,230 @@
+using System.Reflection;
+using System.Text.Json;
+using RandySDR;
+
+internal static class PresetLayoutChecks
+{
+    private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+
+    internal static void Run()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "RandySDR-presets-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllText(Path.Combine(directory, "dashboard-layout.json"),
+                "{\"Version\":1,\"Panels\":[{\"Id\":\"radio\",\"X\":400}]}");
+            int scanDistance;
+            int manualDistance;
+            using (var form = CreateForm(directory))
+            {
+                var splitter = Field<SplitContainer>(form, "_workspace");
+                var scan = Field<Panel>(form, "_scanRegion");
+                var manual = Field<Panel>(form, "_manualRegion");
+                var tape = form.Controls.Find("frequencyTape", true).Single();
+                CheckUpperViewport(form);
+                Check(scan.Visible && !manual.Visible && !tape.Visible, "Scan should be the initial preset.");
+                Check(form.Controls.Find("scanResults", true).Single().Visible, "Scan results should be visible.");
+                Check(!ContainsType(form, "DashboardResizeHandle") && !ContainsType(form, "CardResizeGrip"),
+                    "Presets must not install card resize handles.");
+
+                splitter.SplitterDistance = 300 * form.DeviceDpi / 96;
+                scanDistance = splitter.SplitterDistance;
+                Switch(form, OperatingMode.Manual);
+                CheckUpperViewport(form);
+                Check(manual.Visible && !scan.Visible && tape.Visible, "Manual must hide scan and show the tape.");
+                Check(form.Controls.Find("numFrequency", true).Single().Parent == tape,
+                    "The manual tape must contain the live frequency selector.");
+                var radio = Field<CardGroupBox>(form, "groupBox1");
+                CheckChildrenFit(radio.Controls[0]);
+                CheckChildrenFit(tape);
+                splitter.SplitterDistance = 320 * form.DeviceDpi / 96;
+                manualDistance = splitter.SplitterDistance;
+                Switch(form, OperatingMode.Scan);
+                Check(Math.Abs(splitter.SplitterDistance - scanDistance) <= 2,
+                    $"Scan distance must be restored independently ({splitter.SplitterDistance} vs {scanDistance}).");
+                Switch(form, OperatingMode.Manual);
+                Check(Math.Abs(splitter.SplitterDistance - manualDistance) <= 2,
+                    $"Manual distance must be restored independently ({splitter.SplitterDistance} vs {manualDistance}).");
+                foreach (Size size in new[] { new Size(1200, 800), new Size(700, 500), new Size(1600, 1000) })
+                {
+                    form.Size = size;
+                    Application.DoEvents();
+                    CheckUpperViewport(form);
+                    CheckChildrenFit(radio.Controls[0]);
+                    CheckChildrenFit(tape);
+                    CheckChildrenFit(Field<CardGroupBox>(form, "groupBox6").Controls[0]);
+                    Check(splitter.Panel1.Bounds.Bottom <= splitter.Panel2.Bounds.Top,
+                        "Splitter regions must not overlap.");
+                    Check(Field<Panel>(form, "_workspaceScroll").AutoScroll, "Small windows must be scrollable.");
+                    Check(splitter.Panel1MinSize <= splitter.SplitterDistance &&
+                        splitter.SplitterDistance <= splitter.Height - splitter.Panel2MinSize - splitter.SplitterWidth,
+                        "Splitter must remain within its minimum sizes.");
+                    Switch(form, OperatingMode.Scan);
+                    CheckUpperViewport(form);
+                    var tabs = (TabControl)form.Controls.Find("scanControls", true).Single();
+                    for (int i = 0; i < tabs.TabCount - 1; i++)
+                    {
+                        tabs.SelectedIndex = i;
+                        Application.DoEvents();
+                        var card = tabs.SelectedTab!.Controls[0].Controls.OfType<CardGroupBox>().Single();
+                        CheckChildrenFit(card.Controls[0]);
+                    }
+                    var robotCard = Field<CardGroupBox>(form, "_cardRobot");
+                    CheckChildrenFit(robotCard.Controls[0]);
+                    var results = (TabControl)form.Controls.Find("scanResults", true).Single();
+                    for (int i = 0; i < results.TabCount; i++)
+                    {
+                        results.SelectedIndex = i;
+                        Application.DoEvents();
+                        var card = results.SelectedTab!.Controls[0].Controls.OfType<CardGroupBox>().Single();
+                        CheckChildrenFit(card.Controls[0]);
+                    }
+                    Switch(form, OperatingMode.Manual);
+                }
+                Call(form, "ResetModeLayout");
+                Switch(form, OperatingMode.Scan);
+                Check(Math.Abs(splitter.SplitterDistance - scanDistance) <= 2, "Resetting Manual must not reset Scan.");
+
+                var robot = Field<RobotController>(form, "_robot");
+                var pipeline = new ReceiverPipeline(2_400_000);
+                SetField(form, "_pipeline", pipeline);
+                robot.Config.RecordClips = true;
+                robot.Config.ClipFolder = Path.Combine(directory, "clips");
+                robot.Config.MinFreeGb = 0;
+                Field<CheckBox>(form, "_chkLog").Checked = false;
+                robot.AttachPipeline(pipeline);
+                Call(form, "UpdateControlsState", true);
+                Field<Button>(form, "btnStop").Enabled = true;
+                Call(form, "ToggleScan", true);
+                var scanner = Field<SignalScanner>(form, "_scanner");
+                Check(scanner.State == ScanState.Scanning && pipeline.AudioTap != null,
+                    "Robot scan must be active before switching.");
+                Call(scanner, "Lock", 0, 15d);
+                Check(scanner.State == ScanState.Locked && robot.Recorder.IsRecording,
+                    "Robot recording must be active before switching.");
+                Switch(form, OperatingMode.Manual);
+                Check(scanner.State == ScanState.Idle && pipeline.AudioTap == null &&
+                    !robot.Recorder.IsRecording && scanner.ExtraLockout == null &&
+                    !Field<System.Windows.Forms.Timer>(form, "_scanTimer").Enabled &&
+                    !Field<System.Windows.Forms.Timer>(form, "_robotTimer").Enabled,
+                    "Manual mode must stop scanning and detach the robot.");
+                Switch(form, OperatingMode.Scan);
+                Check(Field<System.Windows.Forms.Timer>(form, "_robotTimer").Enabled, "Scan mode must restore robot refresh.");
+                Switch(form, OperatingMode.Manual);
+                splitter.SplitterDistance = 340 * form.DeviceDpi / 96;
+                manualDistance = splitter.SplitterDistance;
+            }
+            using (var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "dashboard-layout.json"))))
+            {
+                var names = json.RootElement.EnumerateObject().Select(p => p.Name).Order().ToArray();
+                Check(names.SequenceEqual(new[] { "ManualSplitterDistance", "ScanSplitterDistance", "Version" }),
+                    "Saved layouts must contain only version and per-mode splitter distances.");
+            }
+            using (var form = CreateForm(directory))
+            {
+                Check(Math.Abs(Field<SplitContainer>(form, "_workspace").SplitterDistance - scanDistance) <= 2,
+                    "Scan splitter must persist across restarts.");
+                Switch(form, OperatingMode.Manual);
+                Check(Math.Abs(Field<SplitContainer>(form, "_workspace").SplitterDistance - manualDistance) <= 2,
+                    "Manual splitter must persist across restarts.");
+                Call(form, "ResetModeLayout");
+            }
+            using (var form = CreateForm(directory))
+            {
+                Switch(form, OperatingMode.Manual);
+                Check(Field<SplitContainer>(form, "_workspace").SplitterDistance != manualDistance,
+                    "Manual reset must persist across restarts.");
+                Switch(form, OperatingMode.Scan);
+                Check(Math.Abs(Field<SplitContainer>(form, "_workspace").SplitterDistance - scanDistance) <= 2,
+                    "Resetting Manual must preserve the saved Scan distance.");
+            }
+            foreach (int distance in new[] { -100, 1, 20000 })
+            {
+                File.WriteAllText(Path.Combine(directory, "dashboard-layout.json"),
+                    $"{{\"Version\":2,\"ScanSplitterDistance\":{distance},\"ManualSplitterDistance\":{distance}}}");
+                using var form = CreateForm(directory);
+                foreach (OperatingMode mode in Enum.GetValues<OperatingMode>())
+                {
+                    Switch(form, mode);
+                    CheckUpperViewport(form);
+                    int restored = Field<SplitContainer>(form, "_workspace").SplitterDistance * 96 / form.DeviceDpi;
+                    Check(restored >= 260 && restored <= 400, "Saved spectrum heights must be clamped.");
+                    Call(form, "ResetModeLayout");
+                    CheckUpperViewport(form);
+                    int reset = Field<SplitContainer>(form, "_workspace").SplitterDistance * 96 / form.DeviceDpi;
+                    Check(Math.Abs(reset - 280) <= 1, "Reset must restore a compact, paintable spectrum strip.");
+                }
+            }
+            Console.WriteLine("Preset layout checks passed.");
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    private static Form1 CreateForm(string directory)
+    {
+        var ctor = typeof(Form1).GetConstructor(Private, null, new[] { typeof(string) }, null)!;
+        var form = (Form1)ctor.Invoke(new object[] { directory });
+        form.ShowInTaskbar = false;
+        form.Show();
+        Application.DoEvents();
+        return form;
+    }
+
+    private static bool ContainsType(Control root, string name) =>
+        root.GetType().Name == name || root.Controls.Cast<Control>().Any(c => ContainsType(c, name));
+    private static void CheckUpperViewport(Form1 form)
+    {
+        var splitter = Field<SplitContainer>(form, "_workspace");
+        var card = Field<CardGroupBox>(form, "groupBox6");
+        var plot = Field<SpectrumDisplay>(form, "picSpectrum");
+        Check(card.Visible && card.Enabled && card.Parent!.ClientRectangle.Contains(card.Bounds),
+            $"Spectrum card must be inside its upper viewport: {card.Bounds} in {card.Parent!.ClientRectangle}.");
+        Check(plot.Visible && plot.Enabled && plot.Height >= 100 && plot.Width >= 100,
+            $"Spectrum plot must be visible and paintable: {plot.Bounds}.");
+        Check(card.Dock == DockStyle.Fill && card.Parent == splitter.Panel1 &&
+            card.Location == Point.Empty, "Spectrum must fill Panel1 directly, without a scroll canvas offset.");
+        Check(splitter.Panel1.RectangleToScreen(splitter.Panel1.ClientRectangle)
+            .Contains(plot.RectangleToScreen(plot.ClientRectangle)), "The spectrum must not be below an upper scrollbar.");
+        var host = Field<Panel>(form, "_workspaceScroll");
+        var toolbar = form.Controls.Cast<Control>().Single(c => c.Dock == DockStyle.Top);
+        var status = Field<Label>(form, "lblStatus");
+        Check(host.Top == toolbar.Bottom && host.Bottom <= status.Top,
+            "The fill host must occupy only the space between the toolbar and status bar.");
+    }
+    private static void CheckChildrenFit(Control parent)
+    {
+        var children = parent.Controls.Cast<Control>().Where(c => c.Visible).ToArray();
+        if (parent is TableLayoutPanel)
+            for (int i = 0; i < children.Length; i++)
+                for (int j = i + 1; j < children.Length; j++)
+                    Check(!children[i].Bounds.IntersectsWith(children[j].Bounds),
+                        $"Controls overlap in {parent.GetType().Name}: {children[i].Text} / {children[j].Text}.");
+        foreach (Control child in children)
+        {
+            Check(child.Left >= 0 && child.Top >= 0 && child.Right <= parent.ClientSize.Width &&
+                child.Bottom <= parent.ClientSize.Height,
+                $"{child.GetType().Name} '{child.Text}' is clipped: {child.Bounds} in {parent.GetType().Name} {parent.ClientSize}.");
+            if (child is FlowLayoutPanel or TableLayoutPanel)
+                CheckChildrenFit(child);
+        }
+    }
+    private static T Field<T>(object instance, string name) =>
+        (T)instance.GetType().GetField(name, Private)!.GetValue(instance)!;
+    private static void SetField(object instance, string name, object value) =>
+        instance.GetType().GetField(name, Private)!.SetValue(instance, value);
+    private static void Call(object instance, string name, params object[] args) =>
+        instance.GetType().GetMethod(name, Private)!.Invoke(instance, args);
+    private static void Switch(Form1 form, OperatingMode mode)
+    {
+        Call(form, "SwitchMode", mode);
+        Application.DoEvents();
+    }
+    private static void Check(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+}

@@ -55,15 +55,19 @@ Screening is heuristic: speech-like audio, digital signals, or transmissions tha
 **Ollama classification**: Start `ollama serve` before enabling classification. Default model is `qwen3.5:35b-a3b-q4_K_M` at `http://localhost:11434`. Configure URL, model name, timeout, and other parameters in **Robot Settings**. The classifier uses JSON-schema constrained responses for reliable parsing.
 
 ## UI layout notes
-- Cards can be moved, resized, collapsed, or hidden using the dashboard toolbar. **Default** and **Compact** provide built-in arrangements; **Save Layout** preserves your arrangement as **Custom 1**.
-- Settings use compact, content-sized rows. Scan range fields stay together, related options wrap together on narrower cards, and audio sliders and buttons retain their normal height when a card grows. Spectrum plots and lists use the remaining space.
-- The Radio card places tuning beside audio and sizes its sections to their contents. Its smaller minimum width allows a more compact arrangement; the built-in layouts can place other cards beside it on wider workspaces.
-- Narrow or short cards scroll as needed without retaining the old oversized content width. Existing saved card positions and sizes are preserved; choose **Reset to Default** to start a fresh arrangement.
+- Choose **Scan** or **Manual** in the top bar. Scan shows scanner settings, the detection log and robot; use the Radio tab to open and start the receiver. Manual shows the frequency tape and radio, demodulation, gain, squelch and audio controls. Switching to Manual stops an active scan and detaches the robot recorder; previously queued clip processing can continue.
+- Drag the splitter below the spectrum to adjust each mode independently. **Reset Layout** resets only the current mode. Splitter distances are saved automatically in `%AppData%\RandySDR\dashboard-layout.json`; older freeform card positions are not imported.
+- The spectrum fills the upper viewport in both modes, including its idle display. Saved spectrum heights are bounded to 260–400 logical pixels; reset restores 280, preventing collapsed plots or oversized top bands.
+- In Manual mode, choose a highlighted step button: **1 MHz**, **100 kHz**, **25 kHz**, **12.5 kHz**, **5 kHz**, **1 kHz** or **100 Hz**. Drag the ruler to scroll frequency, or wheel over it to tune. Shift uses one tenth of the step; Ctrl uses ten times the step. The tuning needle and step hint show how to interact; tick labels adapt their spacing to remain readable. The digit selector below the ruler remains the primary frequency readout.
+- Click the spectrum or waterfall to tune. **Auto-Step** snaps normal left-clicks to the selected band's channel raster (or a recognized band, with the tape step as a fallback). **Shift+left-click** and **right-click** tune the nearest FFT bin's exact Hz without snapping. **Center on click** is off by default: the frequency marker moves while the viewport stays fixed. Enable it to center on the tuned frequency; tape/digit tuning centers normally. Spectrum clicks do not tune in Scan mode.
+- The workspace and individual regions scroll when needed so controls remain reachable on smaller windows.
 - Frequency digits use Consolas on a dark background. The status bar shows connection state and retune progress during scans.
 - **Robot Settings** dialog (toolbar button) configures Ollama, Whisper, recording, retention, early skip, and triage thresholds.
 - The workspace toolbar reports device opening, opened, started, stopped and closed states, plus normal or robot scanning. A channel lock shows **LOCK** and its frequency in red, retaining the scan mode; resuming or stopping clears the red indicator. Detailed status messages remain in the bottom status bar.
 
-Layout regression checks: `dotnet run --project Tests\PanelResizeChecks\PanelResizeChecks.csproj -- --dashboard-only`. These check compact control placement, wrapping and scrolling, plus dashboard resizing and saved layouts.
+Layout regression checks: `dotnet run --project Tests\PanelResizeChecks\PanelResizeChecks.csproj -- --preset-layout-only`. These check mode switching, control geometry, scanner shutdown and splitter persistence.
+
+Manual tuning checks: `dotnet run --project Tests\PanelResizeChecks\PanelResizeChecks.csproj -- --manual-tuning-only`.
 
 ## Troubleshooting
 - If audio is silent even when unmuted with squelch off, stop and restart reception. Each start restores the application's WinMM output channel gain to unity; mute and volume remain controlled in software. This repairs inherited zero channel levels that can silence output even when Windows' session volume reads 100%. Windows master volume and session mute are not changed.

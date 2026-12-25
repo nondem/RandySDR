@@ -18,6 +18,10 @@ namespace RandySDR
         private int _wfWidth;
 
         private double _centerHz;
+        private double _viewCenterHz;
+        private double _tunedHz;
+        private bool _holdViewCenter;
+        private bool _viewInitialized;
         private int _sampleRateHz = 2_400_000;
         private int _channelBwHz = 200_000;
 
@@ -31,12 +35,44 @@ namespace RandySDR
         [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public bool PeakHold { get; set; } = true;
 
+        public event EventHandler<FrequencyTuneEventArgs>? FrequencyTuneRequested;
+
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public bool CenterOnClick { get; set; }
+
+        public double ViewCenterHz => _viewCenterHz;
+
+        public void SetTunedFrequency(double hz, bool preserveView = false)
+        {
+            _tunedHz = hz;
+            _holdViewCenter = preserveView;
+            if (!_viewInitialized || !preserveView) _viewCenterHz = hz;
+            _viewInitialized = true;
+            Invalidate();
+        }
+
+        public bool TryGetFrequencyAt(Point point, out long frequencyHz)
+        {
+            frequencyHz = 0;
+            int width = Width - 44 - 8;
+            if (_db.Length == 0 || width < 50 || Height < 100 ||
+                point.X < 44 || point.X > 44 + width || point.Y < 8 || point.Y >= Height - 22)
+                return false;
+            double hz = _viewCenterHz + ((point.X - 44) / (double)width - 0.5) * _sampleRateHz / Zoom;
+            double bin = (hz - _centerHz) / _sampleRateHz * _db.Length + _db.Length / 2.0;
+            if (bin < 0 || bin > _db.Length - 1) return false;
+            int index = Math.Clamp((int)Math.Round(bin, MidpointRounding.AwayFromZero), 0, _db.Length - 1);
+            frequencyHz = (long)Math.Round(_centerHz + (index - _db.Length / 2.0) * _sampleRateHz / _db.Length,
+                MidpointRounding.AwayFromZero);
+            return true;
+        }
+
         private double _zoom = 1.0;
         private bool _autoRange = true;
         private float _manualRange = 80f;
         private float _manualRef = -20f;
 
-        /// <summary>Horizontal zoom (1 = full sample-rate span), centred on the tuned frequency.</summary>
+        /// <summary>Horizontal zoom (1 = full sample-rate span), centred on the viewport frequency.</summary>
         [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public double Zoom
         {
@@ -91,7 +127,11 @@ namespace RandySDR
             if (db.Length == 0)
                 return;
 
+            if (_centerHz != centerHz || _sampleRateHz != sampleRateHz) Clear();
             _centerHz = centerHz;
+            _tunedHz = centerHz;
+            if (!_viewInitialized || !_holdViewCenter) _viewCenterHz = centerHz;
+            _viewInitialized = true;
             _sampleRateHz = sampleRateHz;
             _channelBwHz = channelBwHz;
 
@@ -229,7 +269,7 @@ namespace RandySDR
             int n = _db.Length;
             // Visible bin window [vb0, vb0 + vbN) of the full-span FFT
             double vbF = n / _zoom;
-            double vb0 = (n - vbF) / 2.0;
+            double vb0 = (n - vbF) / 2.0 + (_viewCenterHz - _centerHz) / _sampleRateHz * n;
 
             if (_db.Length == 0)
             {
@@ -254,9 +294,9 @@ namespace RandySDR
             }
 
             // Vertical frequency grid + axis labels
-            double startHz = _centerHz - halfSpan;
+            double startHz = _viewCenterHz - halfSpan;
             double stepHz = ChooseStep(visSpan);
-            for (double f = Math.Ceiling(startHz / stepHz) * stepHz; f <= _centerHz + halfSpan; f += stepHz)
+            for (double f = Math.Ceiling(startHz / stepHz) * stepHz; f <= _viewCenterHz + halfSpan; f += stepHz)
             {
                 float x = left + (float)((f - startHz) / visSpan * plotW);
                 g.DrawLine(gridPen, x, specRect.Top, x, wfRect.Bottom);
@@ -267,7 +307,7 @@ namespace RandySDR
 
             // Tuned channel passband
             float bwPx = (float)(_channelBwHz / visSpan * plotW);
-            float cx = left + plotW / 2f;
+            float cx = left + (float)((_tunedHz - startHz) / visSpan * plotW);
             using (var bandBrush = new SolidBrush(Color.FromArgb(28, 255, 80, 80)))
             {
                 g.FillRectangle(bandBrush, cx - bwPx / 2, specRect.Top, bwPx, specRect.Height);
@@ -283,9 +323,10 @@ namespace RandySDR
             var peakPts = new PointF[plotW];
             for (int px = 0; px < plotW; px++)
             {
-                int b0 = Math.Clamp((int)(vb0 + px * vbF / plotW), 0, n - 1);
-                int b1 = Math.Max(b0 + 1, (int)(vb0 + (px + 1) * vbF / plotW));
-                float m = float.MinValue, pk = float.MinValue;
+                int rawB0 = (int)Math.Floor(vb0 + px * vbF / plotW);
+                int b0 = Math.Max(0, rawB0);
+                int b1 = Math.Min(n, Math.Max(rawB0 + 1, (int)Math.Ceiling(vb0 + (px + 1) * vbF / plotW)));
+                float m = _minDb, pk = _minDb;
                 for (int b = b0; b < b1 && b < n; b++)
                 {
                     if (_db[b] > m) m = _db[b];
@@ -330,10 +371,11 @@ namespace RandySDR
             if (_mouseX >= left && _mouseX < left + plotW)
             {
                 double f = startHz + (double)(_mouseX - left) / plotW * visSpan;
-                int bin = Math.Clamp((int)(vb0 + (double)(_mouseX - left) / plotW * vbF), 0, n - 1);
+                int bin = (int)Math.Round(vb0 + (double)(_mouseX - left) / plotW * vbF);
                 using var curPen = new Pen(Color.FromArgb(120, 255, 255, 255));
                 g.DrawLine(curPen, _mouseX, specRect.Top, _mouseX, wfRect.Bottom);
-                string txt = $"{f / 1e6:0.000} MHz   {_db[bin]:0.0} dBFS";
+                string level = bin >= 0 && bin < n ? $"{_db[bin]:0.0} dBFS" : "No samples";
+                string txt = $"{f / 1e6:0.000000} MHz   {level}";
                 var sz = g.MeasureString(txt, Font);
                 float tx = Math.Min(_mouseX + 8, specRect.Right - sz.Width - 4);
                 using var bg = new SolidBrush(Color.FromArgb(200, 0, 0, 0));
@@ -363,6 +405,20 @@ namespace RandySDR
             base.OnMouseMove(e);
             _mouseX = e.X;
             Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            RequestTune(e.Location, e.Button, ModifierKeys);
+        }
+
+        private void RequestTune(Point point, MouseButtons button, Keys modifiers)
+        {
+            if (!Enabled || button is not (MouseButtons.Left or MouseButtons.Right) ||
+                !TryGetFrequencyAt(point, out long hz)) return;
+            FrequencyTuneRequested?.Invoke(this, new FrequencyTuneEventArgs(hz,
+                button == MouseButtons.Right || modifiers.HasFlag(Keys.Shift)));
         }
 
         protected override void OnMouseLeave(EventArgs e)

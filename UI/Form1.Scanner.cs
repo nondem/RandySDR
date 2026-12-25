@@ -136,16 +136,9 @@ namespace RandySDR
             _cardGraph = AddScanCard("Activity Graph", _scanGraph, 50);
             _cardLog = AddScanCard("Detection Log", ListSection(null, _lstLog, btnClearLog, btnSaveLog), 25);
             _cardLock = AddScanCard("Locked-out Frequencies", ListSection("Skipped by the scanner", _lstLockouts, btnRemoveLockout, btnClearLockouts), 25);
-            _wideCards.UnionWith(new[] { _cardRange, _cardDetect, _cardBehave });
             BuildRobotCard();
-            HookCardCollapse(groupBox1, groupBox6,
-                _cardRange, _cardDetect, _cardBehave, _cardControl, _cardGraph, _cardLog, _cardLock, _cardRobot);
 
             LoadScanSettingsToUi();
-            if (!new DashboardLayoutStore(LayoutDirectory).Exists)
-                LoadPanelOrder();
-            SizeWorkspace();
-            InitializeDashboard();
 
             _lstPresets.CheckedPresetsChanged += PresetChanged;
             foreach (var n in new[] { _numStart, _numStop, _numStep })
@@ -721,13 +714,12 @@ namespace RandySDR
             Set(_cardLock, usable || hasLock, hasLock ? $"{_lstLockouts.Items.Count} SKIPPED" : null);
 
             _cardRange.Enabled = true;
-            // Before wrapping, direct children include controls with their own enabled state.
-            if (!_dashboardReady) return;
+            if (!_layoutReady) return;
             var deviceCards = new[] { _cardRange, _cardDetect, _cardBehave, _cardControl };
             foreach (var c in deviceCards)
                 if (c != null)
                     foreach (Control child in c.Controls)
-                        if (child is not DashboardResizeHandle) child.Enabled = c.Active;
+                        child.Enabled = c.Active;
         }
 
         private void LockOutCurrent()

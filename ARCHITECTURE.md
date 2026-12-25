@@ -33,15 +33,16 @@ UI timer (50 ms) --> ReceiverPipeline.LastIqData --> SpectrumAnalyzer (FFT) --> 
 | | `Form1.Spectrum.cs` | Spectrum timer, zoom, range, ref level. |
 | | `Form1.Scanner.cs` | Scanner state machine UI, cards, presets, lockouts, CSV export. |
 | | `Form1.SquelchLink.cs` | Optional link between audio squelch and scanner detection threshold; noise floor tracking on quiet hops. |
-| | `Form1.Layout.cs` | Dashboard layout builder, migration of legacy panel settings. |
+| | `Form1.Layout.cs` | Scan/manual preset layout builder and mode switching. |
 | | `Form1.Diagnostics.cs` | Diagnostics report UI. |
 | | `Form1.Robot.cs` | Scan robot UI: status, recent clips, lockout suggestions, Re-run AI button. |
-| | `Form1.Collapse.cs` | Card collapse/expand functionality for dashboard panels. |
 | | `Form1.Style.cs` | Card-based dark theme styling, animated glow on active cards. |
 | | `Form1.Designer.cs` / `.resx` | Layout (keep handler names in sync). |
-| | `CardGroupBox.cs`, `CardResizeGrip.cs` | Custom card controls with foldable headers and glow effects. |
-| | `DashboardLayoutStore.cs`, `DashboardResizeHandle.cs` | Dashboard layout persistence, resize handles for panels. |
-| | `PanelLayoutEngine.cs` | Legacy panel settings migration engine. |
+| | `CardGroupBox.cs`, `CardResizeGrip.cs` | Custom cards and legacy card resize grip. |
+| | `DashboardLayoutStore.cs` | Per-mode splitter distance persistence. |
+| | `FrequencyTapeControl.cs` | Double-buffered manual ruler with step buttons, measured tick-label spacing, drag/wheel input and digit selector slot. |
+| | `FrequencyTuneEventArgs.cs` | Spectrum tuning request with exact-bin bypass flag. |
+| | `PanelLayoutEngine.cs` | Legacy panel layout calculations. |
 | | `ClipDetailsForm.cs` | Read-only transcript/summary viewer for selected clips. |
 | | `RobotSettingsForm.cs` | Settings dialog: Ollama, Whisper, recording, retention, early skip, triage thresholds. |
 | | `SpectrumDisplay.cs`, `FrequencySelector.cs`, `SignalMeter.cs`, `ScanGraph.cs` | Custom controls. |
@@ -82,8 +83,9 @@ UI timer (50 ms) --> ReceiverPipeline.LastIqData --> SpectrumAnalyzer (FFT) --> 
 - With automatic mode enabled, each named preset selects its documented AM, wide-FM, or narrow-FM mode when selected and at scan start; custom ranges use the first channel at start and the locked frequency thereafter. Unknown custom bands keep the current mode. Preset identities are persisted so overlapping bands retain the preset's mode; manual mode remains unchanged when automatic selection is off (except the existing CB and law-enforcement preset shortcuts).
 - The expanded CB preset scans 225 contiguous 10 kHz channels in five labeled 45-channel banks, including Alpha slots. CB channel metadata supplies per-channel AM/LSB/USB modes on selection or lock when automatic mode is enabled, and labels appear in the scan status, graph hover, and detection log/CSV. Legacy saved 40-channel CB settings migrate to this plan. The extended plan does not imply transmit authorization.
 - Law enforcement VHF/UHF search presets use narrow FM, 1.25/6.25 kHz grids respectively, and the scanner's minimum 12.5 kHz detection window. The VHF scan plan excludes 162.400–162.550 MHz weather channels with a 50 kHz guard on each side; custom scans and the NOAA preset remain unaffected. Their selection is saved so the VHF airband overlap remains narrow FM when automatic mode is enabled. These broad ranges are not dedicated channel plans, and digital/trunked systems are not decoded.
-- `UI/Form1.Layout.cs` builds cards and uses `UI/PanelLayoutEngine.cs` to migrate legacy order and size settings. `UI/Form1.Dashboard.cs` owns the fixed toolbar, freeform scrollable workspace, built-in layouts, panel visibility, focus, locking, optional grid snapping, and layout application. `UI/DashboardResizeHandle.cs` handles right, bottom, and corner resizing. Cards have scrollable content viewports so smaller dimensions do not discard controls.
-- `UI/DashboardLayoutStore.cs` validates and atomically saves Custom 1 to `%AppData%\RandySDR\dashboard-layout.json`, including position, size, visibility, collapse state, and stacking order. The saved custom layout loads at startup; older `panel-layout.json` and `panel-sizes.json` files are retained for migration. Unknown panels are ignored, missing panels use defaults, and panels saved outside a smaller viewport are moved into view when possible. The window is clamped to the screen working area on load. Designer uses `AutoScaleMode.Dpi` at 144 dpi. Dark theme is set in `Program.cs`.
+- `UI/Form1.Layout.cs` owns the Scan and Manual presets, with a single horizontal splitter and scrollable docked regions. Manual mode stops the scanner, detaches the robot via the existing stop path, and pauses robot UI refresh; queued clip processing can continue. Scan mode resumes robot UI refresh. The Radio card is shared between modes.
+- `UI/DashboardLayoutStore.cs` atomically saves only per-mode splitter distances to `%AppData%\RandySDR\dashboard-layout.json`. Version 1 freeform layouts are ignored; old panel files are not imported. Reset affects only the current mode. The window is clamped to the screen working area on load. Designer uses `AutoScaleMode.Dpi` at 144 dpi. Dark theme is set in `Program.cs`.
+- Manual tape input synchronizes through `FrequencySelector.Value` and the existing retune handler; equality checks prevent event feedback. Spectrum click requests are handled only in Manual mode, with optional band-raster snapping or exact-bin tuning. Spectrum acquisition center and viewport center are separate: click retunes preserve the viewport unless Center on click is enabled, while ordinary tape/digit tuning recenters. New acquisition centers discard stale peak/waterfall history.
 - Scanner is unverified on live hardware; the spectrum timer remains active during scanning to keep the display updated.
 
 ## Scan robot (Robot/ + UI/Form1.Robot.cs)

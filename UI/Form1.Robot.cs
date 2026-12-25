@@ -108,7 +108,6 @@ namespace RandySDR
                 layout.Controls.Add(c);
             }
             _cardRobot = AddScanCard("Scan Robot", layout, 50);
-            _wideCards.Add(_cardRobot);
 
             _loadingRobotUi = true;
             if (_robot != null)
