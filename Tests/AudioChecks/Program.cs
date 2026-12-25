@@ -20,6 +20,12 @@ try
     player.Muted = true;
     Check(Output(player).Volume > 0.99f, "Software mute must not zero Windows output channel gain.");
 
+    player.Muted = false;
+    player.AddSamples(new float[ReceiverPipeline.AudioSampleRate * 5]);
+    Check(player.BufferOverruns > 0 && player.BufferedBytes <= ReceiverPipeline.AudioSampleRate * 4,
+        "Audio buffer overflow must discard stale audio without throwing or exceeding capacity.");
+
+    player.Muted = true;
     player.Stop();
     previousOutput.Volume = 0f;
     player.Start();

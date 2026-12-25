@@ -1,3 +1,5 @@
+using System.Text;
+
 // RobotLogger - centralized logging for robot scanning workflow
 // Provides thread-safe, circular buffer logging with file and in-memory storage
 
@@ -14,11 +16,14 @@ namespace RandySDR
     /// <summary>Thread-safe circular buffer for robot workflow logs.</summary>
     public sealed class RobotLogger : IDisposable
     {
+        private const long MaxFileSizeBytes = 5 * 1024 * 1024;
+        private const int RetainedArchives = 3;
+
         private readonly object _gate = new();
         private readonly List<RobotLogEntry> _entries = new(500);
         private readonly string _logFilePath;
-        private readonly FileStream _logFile;
-        private readonly StreamWriter _writer;
+        private FileStream? _logFile;
+        private StreamWriter? _writer;
         private int _maxEntries = 1000;
 
         /// <summary>Maximum number of entries to keep in memory. Default: 1000.</summary>
@@ -51,14 +56,16 @@ namespace RandySDR
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(_logFilePath) ?? ".");
-                _logFile = File.Open(_logFilePath, FileMode.Append, FileAccess.Write, FileShare.Read);
-                _writer = new StreamWriter(_logFile) { AutoFlush = true };
+                OpenLogFile();
+                if (_logFile!.Length > MaxFileSizeBytes)
+                    RotateLogFile();
             }
             catch (Exception ex)
             {
                 RobotLogger.DebugWrite($"RobotLogger failed to open log file {_logFilePath}: {ex.Message}");
-                _logFile = null;
+                _writer?.Dispose();
                 _writer = null;
+                _logFile = null;
             }
         }
 
@@ -81,16 +88,23 @@ namespace RandySDR
                     try
                     {
                         var timestamp = entry.Timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff");
-                        _writer.WriteLine($"[{timestamp}] [{level}] [{source}] {message}");
+                        var text = new StringBuilder()
+                            .Append('[').Append(timestamp).Append("] [").Append(level).Append("] [")
+                            .Append(source).Append("] ").Append(message).AppendLine();
                         if (details != null)
-                        {
-                            _writer.WriteLine($"  Details: {details}");
-                        }
-                        _writer.WriteLine();
+                            text.Append("  Details: ").AppendLine(details);
+                        text.AppendLine();
+                        string logText = text.ToString();
+                        if (_logFile!.Length + Encoding.UTF8.GetByteCount(logText) > MaxFileSizeBytes)
+                            RotateLogFile();
+                        _writer?.Write(logText);
                     }
                     catch (Exception ex)
                     {
                         DebugWrite($"RobotLogger failed to write to file: {ex.Message}");
+                        _writer?.Dispose();
+                        _writer = null;
+                        _logFile = null;
                     }
                 }
             }
@@ -147,8 +161,35 @@ namespace RandySDR
 
         public void Dispose()
         {
+            lock (_gate)
+            {
+                _writer?.Dispose();
+                _writer = null;
+                _logFile = null;
+            }
+        }
+
+        private void OpenLogFile()
+        {
+            _logFile = File.Open(_logFilePath, FileMode.Append, FileAccess.Write, FileShare.Read);
+            _writer = new StreamWriter(_logFile) { AutoFlush = true };
+        }
+
+        private void RotateLogFile()
+        {
             _writer?.Dispose();
-            _logFile?.Dispose();
+            _writer = null;
+            _logFile = null;
+
+            for (int i = RetainedArchives; i >= 1; i--)
+            {
+                string source = i == 1 ? _logFilePath : $"{_logFilePath}.{i - 1}";
+                string destination = $"{_logFilePath}.{i}";
+                if (File.Exists(destination)) File.Delete(destination);
+                if (File.Exists(source)) File.Move(source, destination);
+            }
+
+            OpenLogFile();
         }
     }
 }

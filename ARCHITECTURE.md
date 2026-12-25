@@ -17,14 +17,14 @@ UI timer (50 ms) --> ReceiverPipeline.LastIqData --> SpectrumAnalyzer (FFT) --> 
 | `Sdr/` | `RtlSdrWrapper.cs` | Device open/close, sample rate, frequency, gain, AGC, bias-T, PPM, offset tuning, direct sampling. `DeviceInfo`, `NativeMethods` live here too. |
 | | `NativeRtlSdr.cs` | Raw P/Invoke declarations (`rtlsdr_*`). |
 | | `ThreadSafeBuffer.cs` | USB read thread + queue. Does nothing but read and enqueue. |
-| | `ReceiverPipeline.cs` | Owns read thread, DSP thread, demodulator, audio player. UI uses only this. |
+| | `ReceiverPipeline.cs` | Owns read thread, DSP thread, demodulator, audio player. UI uses only this; failed stream startup stops the audio device. |
 | | `PpmCalibrator.cs` | PPM estimation helper. |
 | `Dsp/` | `DemodulationMode.cs` | Mode enum (Wide FM, Narrow FM, AM, USB, LSB, CW, Raw, Quadrature...). |
 | | `FmDemodulator.cs` | All demodulation, decimation, squelch, volume, final clamp to [-1, 1]. |
 | | `Filters.cs` | Biquad, FIR/low/high/band-pass, de-emphasis, DC blocker, AGC. |
 | | `SpectrumAnalyzer.cs` | FFT -> dB bins with averaging. |
 | | `FrequencyDiagnostics.cs` | Offset / signal diagnostics from I/Q. |
-| `Audio/` | `AudioPlayer.cs` | `WaveOutEvent` + `BufferedWaveProvider`, test tone. Initializes WinMM channel gain to unity on each start; mute and volume are applied to PCM, not output-device gain. |
+| `Audio/` | `AudioPlayer.cs` | `WaveOutEvent` + bounded `BufferedWaveProvider`, test tone. Initializes WinMM channel gain to unity on each start; mute and volume are applied to PCM, not output-device gain. On overflow, stale buffered audio is cleared and counted rather than terminating DSP. |
 | `UI/` | `Form1.cs` | Fields, constructor, control init, enable/disable state, shutdown. |
 | | `Form1.Device.cs` | Open / Close / Start / Stop handlers. |
 | | `Form1.Tuning.cs` | Frequency, sample rate, PPM, tuner BW, offset tuning, scan, direct sampling. |
@@ -52,9 +52,11 @@ UI timer (50 ms) --> ReceiverPipeline.LastIqData --> SpectrumAnalyzer (FFT) --> 
 | | `ClipAnalyzer.cs`, `ClipAnalyzerOptions.cs` | VAD-based clip classification: Carrier/Tone/Noise/Voice/Uncertain. Configurable thresholds. |
 | | `LockoutPolicy.cs` | Auto-lockout decision logic: 3-consecutive-junk rule, total junk time limit, 24-hour window. |
 | | `RobotStore.cs`, `RobotConfig.cs` | SQLite database access and configuration persistence. |
+| | `RobotLogger.cs` | In-memory log ring and persistent log with a 5 MiB active-file limit and three rotated archives. |
 | | `WhisperTranscriber.cs` | Speech-to-text using Whisper.net with CUDA support, hallucination filtering, model download/cache. |
 | | `OllamaClient.cs` | LLM-based classification using local Ollama server, JSON-schema constrained responses. |
 | `Scan/` | `SignalScanner.cs` | Scanner state machine: retune, settle, measure, lock/release signals. |
+| | `ScanDetectionLog.cs` | Durable per-session CSV detection history with immediate flushes; the UI retains only a bounded recent view. |
 | | `ScanSettings.cs` | Scan configuration: range, step, method, threshold, hold mode, lockouts. |
 | | `HopMeasurement.cs` | Per-channel FFT power measurements, noise floor tracking (25th percentile). |
 | | `CbChannels.cs` | CB radio channel definitions and presets. |
@@ -68,7 +70,7 @@ UI timer (50 ms) --> ReceiverPipeline.LastIqData --> SpectrumAnalyzer (FFT) --> 
 - `Scan/HopMeasurement.cs`: averaged 4096-FFT power, DC-spike mask, channel power, noise floor (25th percentile).
 - `Scan/SignalScanner.cs`: state machine; `Tick()` is called by a UI-thread timer (25 ms). Retunes via callback, waits for fresh USB buffers (`BuffersProcessed >= tune+2` and SettleMs), reads `ReceiverPipeline.LastIqData`. Locks onto the strongest armed, non-locked-out channel; released channels re-arm only after dropping below threshold-2 dB.
 - New scans wait at least one second from the first scanner tick and then require two fresh buffers before measuring or detecting, so initial tuner and bandwidth changes can settle. Resume and ordinary retunes still use the normal per-hop settling; editing a running scan does not restart the startup delay.
-- `UI/Form1.Scanner.cs`: scanner cards built in code from TableLayoutPanels, presets, log + CSV, lockout list, auto mode by band, audio muted while hopping (`_scanMuted`, applied in `UpdateDemodulatorSettings`). `UI/ScanGraph.cs` plots strength (dB grid, MHz axis, threshold line).
+- `UI/Form1.Scanner.cs`: scanner cards built in code from TableLayoutPanels, presets, durable per-session detection CSV under `%AppData%\RandySDR\scan-logs` (or the configured layout directory), a 500-row recent UI view, lockout list, auto mode by band, audio muted while hopping (`_scanMuted`, applied in `UpdateDemodulatorSettings`). Save CSV exports the full session; Clear view does not delete the durable history. `UI/ScanGraph.cs` plots strength (dB grid, MHz axis, threshold line).
 - Scan Control offers normal and robot scans. Normal scanning bypasses robot audio capture, early skip and robot lockouts while retaining manual scan lockouts and settings; robot scans use the saved robot options. Stop the active scan before choosing the other mode. The receiver's Scan button starts a normal scan or stops whichever scan is active. Previously queued robot analysis can continue independently.
 - Squelch-link feature (`Form1.SquelchLink.cs`): optional link between audio squelch and scanner detection threshold. Linked mode uses a quiet scan hop to estimate in-channel noise floor; audio squelch = tracked floor + detection threshold + offset, with minimum separation from floor. Manual squelch remains active until a quiet hop is measured.
 - `UI/SignalMeter.cs`: custom control for visual signal strength meter with gradient fill and tick marks.

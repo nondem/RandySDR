@@ -12,6 +12,7 @@ namespace RandySDR
         private readonly object _audioLock = new();
         private bool _muted;
         private float _volume = 1f;
+        private long _bufferOverruns;
 
         public AudioPlayer(int sampleRate = 48000)
         {
@@ -25,8 +26,8 @@ namespace RandySDR
 
             _waveProvider = new BufferedWaveProvider(new WaveFormat(_sampleRate, 16, 1))
             {
-                DiscardOnBufferOverflow = false, // Don't discard - keep audio continuous
-                BufferLength = _sampleRate * 4 // 4 seconds buffer for stability
+                DiscardOnBufferOverflow = true,
+                BufferLength = _sampleRate * 4 // 2 seconds of mono 16-bit audio
             };
 
             _waveOut = new WaveOutEvent
@@ -92,8 +93,25 @@ namespace RandySDR
                 if (_waveProvider == null || _muted)
                     return;
 
+                int samplesToAdd = pcmData.Length / 2;
+                bool overrun = pcmData.Length > _waveProvider.BufferLength
+                    || _waveProvider.BufferedBytes + pcmData.Length > _waveProvider.BufferLength;
+                if (overrun)
+                {
+                    if (pcmData.Length > _waveProvider.BufferLength)
+                    {
+                        int skipBytes = pcmData.Length - _waveProvider.BufferLength;
+                        pcmData = pcmData[skipBytes..];
+                        samplesToAdd = pcmData.Length / 2;
+                    }
+                    _waveProvider.ClearBuffer();
+                    long overruns = Interlocked.Increment(ref _bufferOverruns);
+                    if (overruns == 1 || overruns % 100 == 0)
+                        System.Diagnostics.Debug.WriteLine($"Audio buffer overrun; discarded stale audio ({overruns} total).");
+                }
+
                 _waveProvider.AddSamples(pcmData, 0, pcmData.Length);
-                _totalSamplesAdded += samples.Length;
+                _totalSamplesAdded += samplesToAdd;
                 totalSamplesAdded = _totalSamplesAdded;
                 bufferedSeconds = _waveProvider.BufferedDuration.TotalSeconds;
             }
@@ -164,5 +182,7 @@ namespace RandySDR
         public int BufferedBytes => _waveProvider?.BufferedBytes ?? 0;
         
         public TimeSpan BufferedDuration => _waveProvider?.BufferedDuration ?? TimeSpan.Zero;
+
+        public long BufferOverruns => Interlocked.Read(ref _bufferOverruns);
     }
 }

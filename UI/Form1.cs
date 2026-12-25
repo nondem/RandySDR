@@ -194,6 +194,7 @@ namespace RandySDR
             _pipeline?.Dispose();
             _pipeline = null;
             _sdr?.CloseDevice();
+            _scanLog?.Dispose();
 
         }
 

@@ -14,6 +14,7 @@ internal static class Program
         CheckHoldBehavior();
         CheckAutomaticRetryAndWatchdog();
         CheckRetuneGeneration();
+        CheckDurableDetectionLog();
         string directory = Path.Combine(Path.GetTempPath(), "RandySDR-scan-check-" + Guid.NewGuid());
         Directory.CreateDirectory(directory);
         try
@@ -167,12 +168,54 @@ internal static class Program
                 "The NOAA preset must continue scanning all seven weather channels.");
 
             CheckPresetModes(form, presets, auto, settings);
+            settings.AutoSelectMode = false;
+            settings.LogDetections = true;
+            try
+            {
+                var previousScanLog = Field<ScanDetectionLog?>(form, "_scanLog");
+                long previousEntryCount = previousScanLog?.Count ?? 0;
+                for (int i = 0; i <= ScanDetectionLog.MaxRecentEntries; i++)
+                    Call(form, "OnScanLocked", 146_520_000d + i * 1_000, 10d);
+                var scanLog = Field<ScanDetectionLog>(form, "_scanLog");
+                int visibleLogRows = Field<ListView>(form, "_lstLog").Items.Count;
+                Check(scanLog.Count - previousEntryCount == ScanDetectionLog.MaxRecentEntries + 1
+                    && visibleLogRows == ScanDetectionLog.MaxRecentEntries,
+                    $"The scanner must retain the full session log while bounding visible detection rows (saved {scanLog.Count}, shown {visibleLogRows}).");
+            }
+            finally
+            {
+                Field<ScanDetectionLog?>(form, "_scanLog")?.Dispose();
+            }
             Console.WriteLine("Scan preset, channel grid, mode and persistence checks passed.");
         }
+
         finally
         {
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
             Directory.Delete(directory, true);
+        }
+    }
+
+    private static void CheckDurableDetectionLog()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "RandySDR-detection-log-" + Guid.NewGuid());
+        string exportPath = Path.Combine(directory, "export.csv");
+        try
+        {
+            using (var log = new ScanDetectionLog(directory))
+            {
+                log.Append(new ScanDetectionLogEntry(DateTime.UtcNow, 146.52, 10, "USB, mode", "A \"1\""));
+                log.Append(new ScanDetectionLogEntry(DateTime.UtcNow, 146.525, 11, "NFM", ""));
+                log.ExportTo(exportPath);
+                var lines = File.ReadAllLines(exportPath);
+                Check(lines.Length == 3 && lines[1].Contains("\"USB, mode\"")
+                    && lines[1].Contains("\"A \"\"1\"\"\""),
+                    "Detection CSV export must preserve all rows and escape comma/quote fields.");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
         }
     }
 

@@ -63,6 +63,7 @@ internal static class Program
     private static int Main()
     {
         AnalyzerChecks();
+        LoggerRotationChecks();
         PolicyChecks();
         BandStepCaptureChecks();
         StoreChecks();
@@ -87,8 +88,30 @@ internal static class Program
             Check(transcript.Contains("radio", StringComparison.OrdinalIgnoreCase),
                 "local Whisper model transcribes generated speech");
         }
+
         Console.WriteLine(_failures == 0 ? "ALL PASSED" : $"{_failures} FAILED");
         return _failures == 0 ? 0 : 1;
+    }
+
+    private static void LoggerRotationChecks()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "RandySDR-logger-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string path = Path.Combine(directory, "robot-log.txt");
+            File.WriteAllBytes(path, new byte[5 * 1024 * 1024 + 1]);
+            using (var logger = new RobotLogger(directory))
+                logger.LogInfo("test", "new session entry");
+
+            Check(File.Exists(path + ".1") && new FileInfo(path + ".1").Length > 5 * 1024 * 1024
+                && File.ReadAllText(path).Contains("new session entry"),
+                "Robot logs rotate into bounded archives while new entries continue in the active file");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     private static void BandStepCaptureChecks()

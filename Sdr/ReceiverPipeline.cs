@@ -33,6 +33,7 @@ namespace RandySDR
         public int BuffersProcessed => _buffersProcessed;
         public int QueueSize => _usbBuffer.CurrentQueueSize;
         public int BuffersDropped => _usbBuffer.TotalBuffersDropped;
+        public long AudioBufferOverruns => _audio.BufferOverruns;
         public bool IsRunning => _dspRunning;
         public float AudioVolume
         {
@@ -90,7 +91,10 @@ namespace RandySDR
             _audio.Start();
 
             if (!_usbBuffer.StartReadThread(deviceHandle, sampleRateHz))
+            {
+                _audio.Stop();
                 return false;
+            }
 
             _buffersProcessed = 0;
             _dspRunning = true;

@@ -60,6 +60,7 @@ namespace RandySDR
                 diagnostics += $" (Gain: {trackTunerGain.Value / 10.0:F1} dB)";
             diagnostics += $"\nRTL AGC: {(chkRtlAGC.Checked ? "ON ⚠️ (try OFF)" : "OFF ✓")}";
             diagnostics += $"\nPPM Correction: {numPpm.Value} ppm";
+            diagnostics += $"\nAudio buffer overruns: {_pipeline?.AudioBufferOverruns ?? 0}";
             diagnostics += $"\nVolume: {trackVolume.Value}%";
             float? squelch = CurrentSquelchThreshold();
             diagnostics += squelch is float threshold

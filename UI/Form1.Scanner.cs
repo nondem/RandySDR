@@ -12,8 +12,7 @@ namespace RandySDR
         private string? _scanRangeError;
         private decimal _scanOriginalMHz;
 
-        private sealed record LogEntry(DateTime Time, double MHz, double Db, string Mode, string Channel);
-        private readonly List<LogEntry> _scanLog = new();
+        private ScanDetectionLog? _scanLog;
 
         private CheckedPresetList _lstPresets = null!;
         private ComboBox _cmbMethod = null!, _cmbHold = null!;
@@ -175,7 +174,8 @@ namespace RandySDR
             _btnRobotScan.Click += (_, _) => ToggleScan(true);
             _btnResume.Click += (_, _) => _scanner?.Resume();
             _btnLockout.Click += (_, _) => LockOutCurrent();
-            btnClearLog.Click += (_, _) => { _scanLog.Clear(); _lstLog.Items.Clear(); UpdateCardStates(); };
+            btnClearLog.Text = "Clear view";
+            btnClearLog.Click += (_, _) => { _lstLog.Items.Clear(); UpdateCardStates(); };
             btnSaveLog.Click += (_, _) => SaveScanLog();
             btnRemoveLockout.Click += (_, _) => RemoveSelectedLockout();
             btnClearLockouts.Click += (_, _) => { _scanSettings.LockoutsMHz.Clear(); RefreshLockoutList(); };
@@ -585,10 +585,21 @@ namespace RandySDR
 
             if (_scanSettings.LogDetections)
             {
-                var entry = new LogEntry(DateTime.Now, (double)mhz, db, GetDemodulationMode().ToString(), channel);
-                _scanLog.Add(entry);
+                var entry = new ScanDetectionLogEntry(DateTime.Now, (double)mhz, db, GetDemodulationMode().ToString(), channel);
+                try
+                {
+                    _scanLog ??= new ScanDetectionLog(Path.Combine(LayoutDirectory, "scan-logs"));
+                    _scanLog.Append(entry);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    lblStatus.Text = $"Detection log could not be saved: {ex.Message}";
+                    lblStatus.ForeColor = Color.Red;
+                }
                 var item = new ListViewItem(new[] { entry.Time.ToString("HH:mm:ss"), entry.MHz.ToString("0.0000"), $"+{entry.Db:F0}", entry.Mode, entry.Channel });
                 _lstLog.Items.Insert(0, item);
+                while (_lstLog.Items.Count > ScanDetectionLog.MaxRecentEntries)
+                    _lstLog.Items.RemoveAt(_lstLog.Items.Count - 1);
                 UpdateCardStates();
             }
         }
@@ -702,8 +713,10 @@ namespace RandySDR
                 state == ScanState.Locked ? "LOCKED ON SIGNAL" : running ? "SCANNING" : usable ? "IDLE" : wait,
                 state == ScanState.Locked ? green : running ? blue : usable ? CardGroupBox.InactiveBadgeColor : null);
             Set(_cardGraph, running, running ? "LIVE" : "NOT SCANNING");
-            bool hasLog = _lstLog.Items.Count > 0;
-            Set(_cardLog, running || hasLog, hasLog ? $"{_lstLog.Items.Count} ENTRIES" : running ? "LISTENING" : "EMPTY");
+            bool hasLog = _scanLog != null && _scanLog.Count > 0;
+            Set(_cardLog, running || hasLog, hasLog
+                ? $"{_scanLog!.Count} SAVED / {_lstLog.Items.Count} SHOWN"
+                : running ? "LISTENING" : "EMPTY");
             bool hasLock = _lstLockouts.Items.Count > 0;
             Set(_cardLock, usable || hasLock, hasLock ? $"{_lstLockouts.Items.Count} SKIPPED" : null);
 
@@ -746,16 +759,22 @@ namespace RandySDR
 
         private void SaveScanLog()
         {
-            if (_scanLog.Count == 0)
+            if (_scanLog == null || _scanLog.Count == 0)
             {
                 MessageBox.Show("The detection log is empty.", "Scanner", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             using var dlg = new SaveFileDialog { Filter = "CSV (*.csv)|*.csv", FileName = $"scan-log-{DateTime.Now:yyyyMMdd-HHmmss}.csv" };
             if (dlg.ShowDialog() != DialogResult.OK) return;
-            var lines = new List<string> { "Time,MHz,dB above floor,Mode,Channel" };
-            lines.AddRange(_scanLog.Select(e => $"{e.Time:yyyy-MM-dd HH:mm:ss},{e.MHz:0.0000},{e.Db:F1},{e.Mode},{e.Channel}"));
-            File.WriteAllLines(dlg.FileName, lines);
+            try
+            {
+                _scanLog.ExportTo(dlg.FileName);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                MessageBox.Show(this, $"Could not export the detection log: {ex.Message}", "Scanner",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
 
         private void SelectModeForBand(double mhz) =>
