@@ -66,13 +66,18 @@ internal static class Program
         LoggerRotationChecks();
         PolicyChecks();
         BandStepCaptureChecks();
+        BandChannelChecks();
         StoreChecks();
         MigrationPipelineChecks();
+        RecentClipBandColumnChecks();
         IncomingTranscriptionChecks();
         DurableAiChecks();
         ExistingClipStatusChecks();
         ParseChecks();
         RecorderChecks();
+        RecordingContinuityChecks();
+        ScannerHangChecks();
+        RetuneSettlingChecks.Run(Check);
         SpeechSkipChecks();
         SpeechSkipRecorderChecks();
         SquelchInactivityChecks();
@@ -142,6 +147,9 @@ internal static class Program
                 Check(info.ScanStepHz == 1_250 && row != null && row.Key == LockoutPolicy.ChannelKey(hz, 1_250)
                     && row.Key != LockoutPolicy.ChannelKey(hz, step),
                     "deferred robot analysis uses the scan step captured at lock, not the next band's step");
+                Check(row is { Class: "UNCERTAIN", Status: "analysis-disabled", RmsDb: null }
+                    && !controller.Config.Transcribe && !controller.Config.Classify,
+                    "recording defaults bypass clip analysis, transcription and Ollama");
             }
         }
         finally
@@ -160,7 +168,7 @@ internal static class Program
             var store = new RobotStore(Path.Combine(dir, "robot.db"));
             var config = new RobotConfig
             {
-                ClipFolder = dir, MinFreeGb = 0, Transcribe = true, Classify = false,
+                ClipFolder = dir, MinFreeGb = 0, Transcribe = true, Classify = false, AnalyzeClips = true,
                 TriageMinSpeechSeconds = 10, LockoutMode = AutoLockoutMode.Auto
             };
             var responses = new System.Collections.Concurrent.ConcurrentQueue<Func<Task<string>>>();
@@ -278,6 +286,17 @@ internal static class Program
                 }
                 Check(SpinWait.SpinUntil(() => store.HasOpenLockout(junkKey), TimeSpan.FromSeconds(5)),
                     "confirmed non-speech clips still trigger lockout policy");
+                var automatic = store.Lockouts("active").Single(l => l.Key == junkKey);
+                Check(automatic.ExpiresUtc - automatic.CreatedUtc == LockoutPolicy.AutoCooldown
+                    && automatic.ExpiresUtc - automatic.CreatedUtc <= TimeSpan.FromMinutes(2),
+                    "automatic junk lockouts expire after a bounded cooldown");
+
+                config.AnalyzeClips = false;
+                responses.Enqueue(() => Task.FromResult("without triage"));
+                Record(111, Tone(1000, 3));
+                Check(WaitFor(111, "transcribed") is
+                    { Class: "UNCERTAIN", RmsDb: null, Transcript: "without triage" },
+                    "optional transcription works while ClipAnalyzer is bypassed");
             }
 
             using (var retention = new RobotStore(Path.Combine(dir, "retention.db")))
@@ -419,6 +438,49 @@ internal static class Program
         Check(LockoutPolicy.ChannelKey(146_520_100, 25_000) == LockoutPolicy.ChannelKey(146_525_000, 25_000), "key rounds to step");
     }
 
+    private static void BandChannelChecks()
+    {
+        Check(BandChannelLookup.Format(27_185_000) == "CB 19 • Truckers"
+            && BandChannelLookup.Format(27_065_000) == "CB 9 • Emergency"
+            && BandChannelLookup.Format(27_385_000) == "CB 38 • LSB calling"
+            && BandChannelLookup.Format(27_365_000) == "CB 36 • LSB",
+            "CB calling and emergency channels use the correct labels");
+        foreach (var channel in CbChannels.Channels.Where(c =>
+            int.TryParse(c.Label, out int number) && number is >= 1 and <= 40
+            && c.FrequencyHz is >= 26_965_000 and <= 27_405_000))
+            Check(BandChannelLookup.Format(channel.FrequencyHz).StartsWith($"CB {channel.Label} • ", StringComparison.Ordinal),
+                $"CB channel {channel.Label} matches its plan frequency");
+        Check(BandChannelLookup.Format(27_187_500) == "~CB 19 • Truckers"
+            && BandChannelLookup.Format(27_187_501) == "~CB • 11m",
+            "channel tolerance is inclusive and outside it falls back to band");
+        Check(BandChannelLookup.Format(27_555_000) == "CB 12H • USB calling"
+            && BandChannelLookup.Format(27_575_000).Contains("USB", StringComparison.Ordinal)
+            && BandChannelLookup.Format(26_995_000) == "CB 3A • Alpha / AM"
+            && BandChannelLookup.Format(28_100_000) == "~10m • CW / data",
+            "export calling and sideband hints do not override the 10m amateur band");
+        Check(BandChannelLookup.Format(162_400_000) == "NOAA WX • 162.400 MHz"
+            && BandChannelLookup.Format(462_550_000) == "FRS/GMRS 15 • Simplex / repeater out"
+            && BandChannelLookup.Format(467_550_000) == "GMRS 15 • Repeater input"
+            && BandChannelLookup.Format(151_820_000) == "MURS 1 • Simplex"
+            && BandChannelLookup.Format(156_800_000) == "Marine 16 • Distress / calling"
+            && BandChannelLookup.Format(156_750_000) == "Marine 15 • Environmental",
+            "weather, FRS, GMRS, MURS and marine channel hints");
+        Check(BandChannelLookup.Format(146_521_000) == "~2m • Simplex call"
+            && BandChannelLookup.Format(146_700_000) == "~2m • FM / amateur"
+            && BandChannelLookup.Format(125_000_000) == "~Airband • Civil"
+            && BandChannelLookup.Format(14_200_000) == "~20m • Phone / amateur"
+            && BandChannelLookup.Format(14_074_000) == "20m • FT8"
+            && BandChannelLookup.Format(5_357_000) == "60m • USB dial"
+            && BandChannelLookup.Format(5_360_000) == "—"
+            && BandChannelLookup.Format(432_150_000) == "~70cm • Weak signal"
+            && BandChannelLookup.Format(300_000_000) == "~Airband • Military",
+            "approximate channel and amateur, HF and airband fallbacks");
+        Check(BandChannelLookup.Format(100_000_000) == "—"
+            && BandChannelLookup.Format(double.NaN) == "—"
+            && BandChannelLookup.Format(double.PositiveInfinity) == "—",
+            "unknown and invalid frequencies have no allocation hint");
+    }
+
     private static void StoreChecks()
     {
         using var s = new RobotStore(":memory:");
@@ -430,6 +492,9 @@ internal static class Program
         long key = LockoutPolicy.ChannelKey(146_520_000, 25_000);
         long id = s.InsertClip(res, ClipAnalyzer.Analyze(Tone(1000, 2), Sr), key);
         Check(id > 0 && s.GetClip(id) is { Class: "TONE", Status: "non-voice" }, "non-voice clip has final triage status");
+        Check(s.GetClip(id)?.BandContext == "2m • Simplex call"
+            && s.RecentClips(10).Single().BandContext == "2m • Simplex call",
+            "new clip stores band context for all clip reads");
         long voiceId = s.InsertClip(res, ClipAnalyzer.Analyze(SpeechLike(4), Sr), key);
         Check(s.GetClip(voiceId)?.Status == "analyzed", "voice is not marked non-voice");
         long uncertainId = s.InsertClip(res, ClipAnalyzer.Analyze(SpeechLike(4), Sr, new ClipAnalyzerOptions(10, 0.20, 0.05)), key);
@@ -465,6 +530,40 @@ internal static class Program
         Check(s.Lockouts("active").Count == 0, "lockout expired by TTL");
     }
 
+    private static void RecentClipBandColumnChecks()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "RandySDR-band-column-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var constructor = typeof(Form1).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null,
+                new[] { typeof(string) }, null)!;
+            using var form = (Form1)constructor.Invoke(new object[] { dir });
+            var robot = (RobotController)typeof(Form1).GetField("_robot", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+            try
+            {
+                var clip = new ClipResult(new ClipInfo(1, 27_185_000, "AM", 10), "test.wav",
+                    DateTime.UtcNow, 2, 2, "released", false);
+                robot.Store.InsertClip(clip, null, 1);
+                typeof(Form1).GetMethod("RefreshRobotLists", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(form, null);
+                var list = (ListView)typeof(Form1).GetField("_lstRobotClips", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+                var row = list.Items.Cast<ListViewItem>().Single();
+                Check(list.Columns[8].Text == "Band / Use" && list.Columns[8].Width == 165
+                    && list.Columns[9].Text == "Transcript" && row.SubItems[8].Text == "CB 19 • Truckers"
+                    && row.ToolTipText == row.SubItems[8].Text,
+                    "recent clips show one compact band/use column with its full tooltip");
+                _ = list.Handle;
+                list.Columns[8].Width = 45;
+                Check(row.SubItems[8].Text.EndsWith("…", StringComparison.Ordinal)
+                    && row.ToolTipText == "CB 19 • Truckers", "narrow band column truncates with an ellipsis");
+                list.Columns[8].Width = 165;
+                Check(row.SubItems[8].Text == row.ToolTipText, "resizing restores the complete band hint");
+            }
+            finally { robot.Dispose(); }
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
     private static void MigrationPipelineChecks()
     {
         string dir = Path.Combine(Path.GetTempPath(), "RandySDR-migration-" + Guid.NewGuid());
@@ -487,9 +586,9 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
             }
 
             var store = new RobotStore(path);
-            Check(store.GetClip(1) is { Transcript: "preserved transcript", RmsDb: null },
+            Check(store.GetClip(1) is { Transcript: "preserved transcript", RmsDb: null, BandContext: "2m • Simplex call" },
                 "legacy database migration preserves existing records and unknown metrics");
-            var config = new RobotConfig { ClipFolder = dir, MinFreeGb = 0, Transcribe = true, Classify = false };
+            var config = new RobotConfig { ClipFolder = dir, MinFreeGb = 0, Transcribe = true, Classify = false, AnalyzeClips = true };
             Func<string, CancellationToken, Task<string>> fakeTranscribe = (_, _) => Task.FromResult("test speech");
             var constructor = typeof(RobotController).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null,
                 new[] { typeof(RobotConfig), typeof(RobotStore), typeof(Func<double>), typeof(Func<string, CancellationToken, Task<string>>) }, null)!;
@@ -510,6 +609,36 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
             Check(reopened.GetClip(1)?.Transcript == "preserved transcript", "migration is idempotent on reopen");
             Check(reopened.RecentClips(10).Single(c => c.LockId == 100).Transcript == "test speech",
                 "new transcript persists after reopening migrated database");
+            Check(reopened.RecentClips(10).Single(c => c.LockId == 100).BandContext == "2m • Simplex call",
+                "new clip band context survives reopening");
+            using var verify = new SqliteConnection($"Data Source={path};Pooling=False");
+            verify.Open();
+            using var verifyCmd = verify.CreateCommand();
+            verifyCmd.CommandText = "SELECT BandContext FROM Clips WHERE LockId=100";
+            Check((string?)verifyCmd.ExecuteScalar() == "2m • Simplex call",
+                "band context is persisted rather than only computed when read");
+
+            string nullablePath = Path.Combine(dir, "nullable-band.db");
+            using (var nullableDb = new SqliteConnection($"Data Source={nullablePath};Pooling=False"))
+            {
+                nullableDb.Open();
+                using var cmd = nullableDb.CreateCommand();
+                cmd.CommandText = @"CREATE TABLE Clips(
+Id INTEGER PRIMARY KEY AUTOINCREMENT, Path TEXT, StartUtc TEXT, Hz REAL, Mode TEXT, LockId INTEGER, Key INTEGER,
+DurationSec REAL, Class TEXT, SpeechSec REAL, Transcript TEXT DEFAULT '', Category TEXT DEFAULT '', Urgency INTEGER DEFAULT 0,
+Summary TEXT DEFAULT '', Confidence REAL DEFAULT 0, Starred INTEGER DEFAULT 0, Wrong INTEGER DEFAULT 0,
+Deleted INTEGER DEFAULT 0, Status TEXT DEFAULT 'new', BandContext TEXT);
+INSERT INTO Clips(Path,StartUtc,Hz,Mode,LockId,Key,DurationSec,Class,SpeechSec,BandContext)
+VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',1,1,3,'VOICE',2,NULL),
+('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',2,1,3,'VOICE',2,''),
+('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',3,1,3,'VOICE',2,'saved hint');";
+                cmd.ExecuteNonQuery();
+            }
+            using var nullableStore = new RobotStore(nullablePath);
+            Check(nullableStore.GetClip(1)?.BandContext == "2m • Simplex call"
+                && nullableStore.GetClip(2)?.BandContext == "2m • Simplex call"
+                && nullableStore.GetClip(3)?.BandContext == "saved hint",
+                "nullable and empty legacy hints fall back without replacing saved values");
         }
         finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
     }
@@ -644,6 +773,176 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
         }
     }
 
+    private static void RecordingContinuityChecks()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "RandySDR-preroll-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var clips = new List<ClipResult>();
+            var drops = new List<string>();
+            using var recorder = new ClipRecorder(() => dir, () => 120, () => 0,
+                preRollSeconds: () => 1, confirmationSeconds: () => 0.25);
+            recorder.ClipCompleted += clip => clips.Add(clip);
+            recorder.ClipDropped += (_, reason) => drops.Add(reason);
+            const double hz = 146_520_000;
+            recorder.PrepareTune(hz);
+            recorder.CompleteTune(hz);
+            Feed(recorder, Enumerable.Repeat(0.1f, (int)(Sr * 0.4)).ToArray(), true);
+            Feed(recorder, Enumerable.Repeat(0.2f, Sr).ToArray(), false);
+            DateTime begin = DateTime.UtcNow;
+            recorder.Begin(new ClipInfo(1, hz, "NFM", 10));
+            Feed(recorder, Enumerable.Repeat(0.3f, (int)(Sr * 0.1)).ToArray(), true);
+            recorder.Drain();
+            Check(!recorder.IsWriting && clips.Count == 0, "confirmation dwell delays file creation");
+            Feed(recorder, Enumerable.Repeat(0.4f, (int)(Sr * 0.3)).ToArray(), true);
+            recorder.End("released");
+            recorder.Drain();
+            var clip = clips.Single();
+            var bytes = File.ReadAllBytes(clip.Path);
+            Check(Math.Abs(clip.DurationSec - 1.4) < 0.001
+                && Math.Abs(clip.OpenSec - 0.4) < 0.001
+                && Math.Abs(BitConverter.ToInt16(bytes, 44) / 32767.0 - 0.2) < 0.001
+                && begin - clip.StartUtc >= TimeSpan.FromMilliseconds(990),
+                "bounded pre-roll retains the newest same-frequency samples and backdates the clip");
+
+            recorder.PrepareTune(150_000_000);
+            recorder.CompleteTune(150_000_000);
+            Feed(recorder, Enumerable.Repeat(0.9f, Sr / 2).ToArray(), true);
+            recorder.PrepareTune(151_000_000);
+            recorder.CompleteTune(151_000_000);
+            recorder.Begin(new ClipInfo(2, 151_000_000, "NFM", 10));
+            Feed(recorder, Enumerable.Repeat(0.05f, Sr / 10).ToArray(), true);
+            recorder.End("released");
+            recorder.Drain();
+            var shortClip = clips.Single(c => c.Info.LockId == 2);
+            Check(Math.Abs(shortClip.DurationSec - 0.1) < 0.001
+                && Math.Abs(BitConverter.ToInt16(File.ReadAllBytes(shortClip.Path), 44) / 32767.0 - 0.05) < 0.001,
+                "retuning clears foreign-frequency pre-roll and retains short weak audio");
+
+            recorder.PrepareTune(152_000_000);
+            recorder.CompleteTune(152_000_000);
+            recorder.Begin(new ClipInfo(3, 152_000_000, "NFM", 10));
+            Feed(recorder, new float[Sr / 10], false);
+            recorder.End("released");
+            recorder.Drain();
+            Check(!clips.Any(c => c.Info.LockId == 3) && drops.Contains("confirmation-silence"),
+                "a sub-dwell digital-silence trigger is dropped with a reason");
+
+            recorder.Begin(new ClipInfo(4, 152_000_000, "NFM", 10));
+            Feed(recorder, Enumerable.Repeat(0.00001f, Sr / 10).ToArray(), false);
+            recorder.End("released");
+            recorder.Drain();
+            Check(clips.Any(c => c.Info.LockId == 4),
+                "even very weak nonzero short audio is retained");
+
+            Feed(recorder, Enumerable.Repeat(0.1f, Sr / 10).ToArray(), true);
+            recorder.Begin(new ClipInfo(5, 152_000_000, "NFM", 10));
+            recorder.End("released");
+            recorder.Drain();
+            Check(clips.Any(c => c.Info.LockId == 5 && Math.Abs(c.DurationSec - 0.1) < 0.001),
+                "nonzero pre-roll is retained even when the signal ends before post-lock audio");
+
+            recorder.Begin(new ClipInfo(6, 152_000_000, "NFM", 10));
+            Feed(recorder, new float[Sr / 10], false);
+            typeof(ClipRecorder).GetField("_dropped", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(recorder, recorder.DroppedBlocks + 1);
+            recorder.End("released");
+            recorder.Drain();
+            Check(clips.Any(c => c.Info.LockId == 6),
+                "short silence is retained when a dropped block makes the evidence incomplete");
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
+    private static void ScannerHangChecks()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "RandySDR-hang-" + Guid.NewGuid());
+        Directory.CreateDirectory(dir);
+        try
+        {
+            long now = 0;
+            using var pipeline = new ReceiverPipeline(2_400_000);
+            using var controller = new RobotController(
+                new RobotConfig { ClipFolder = dir, RecordClips = true, MinFreeGb = 0, HangSeconds = 1 },
+                new RobotStore(Path.Combine(dir, "robot.db")), () => 25_000);
+            var settings = new ScanSettings { StartMHz = 146.52, StopMHz = 146.545, StepKHz = 25,
+                Method = ScanMethod.TuneEachChannel, Hold = HoldMode.UntilSignalDrops, HoldSeconds = 0.5,
+                AutoThreshold = false, ThresholdDb = 8 };
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var constructor = typeof(SignalScanner).GetConstructor(flags, null,
+                new[] { typeof(ScanSettings), typeof(Action<uint>), typeof(Func<ReceiverPipeline>), typeof(Func<int>), typeof(Func<long>) }, null)!;
+            var scanner = (SignalScanner)constructor.Invoke(new object[]
+                { settings, (Action<uint>)(_ => { }), (Func<ReceiverPipeline?>)(() => pipeline), (Func<int>)(() => 2_400_000), (Func<long>)(() => now) });
+            controller.AttachPipeline(pipeline);
+            controller.AttachScanner(scanner);
+            Check(scanner.Start(out _), "hang-time scanner starts");
+            typeof(SignalScanner).GetMethod("Lock", flags)!.Invoke(scanner, new object[] { 0, 20d });
+            var clips = new List<ClipResult>();
+            controller.Recorder.ClipCompleted += clips.Add;
+            Feed(controller.Recorder, Tone(500, 0.4), true);
+
+            var random = new Random(42);
+            byte[] quiet = new byte[8192], signal = new byte[8192];
+            for (int i = 0; i < quiet.Length / 2; i++)
+            {
+                double phase = 2 * Math.PI * 2000 * i / 2_400_000;
+                double ni = random.NextDouble() * 4 - 2, nq = random.NextDouble() * 4 - 2;
+                quiet[2 * i] = (byte)Math.Round(127.5 + ni);
+                quiet[2 * i + 1] = (byte)Math.Round(127.5 + nq);
+                signal[2 * i] = (byte)Math.Round(127.5 + ni + 50 * Math.Cos(phase));
+                signal[2 * i + 1] = (byte)Math.Round(127.5 + nq + 50 * Math.Sin(phase));
+            }
+
+            var iqField = typeof(ReceiverPipeline).GetField("_lastIqData", flags)!;
+            var presentField = typeof(SignalScanner).GetField("_lastPresentMs", flags)!;
+            var measure = typeof(SignalScanner).GetMethod("MeasureLocked", flags)!;
+            presentField.SetValue(scanner, 0L);
+            iqField.SetValue(pipeline, quiet);
+            now = 900;
+            measure.Invoke(scanner, new object[] { pipeline, now });
+            Check(scanner.State == ScanState.Locked, "extra hang holds the channel through a short gap");
+            Feed(controller.Recorder, Tone(300, 0.4), false);
+            iqField.SetValue(pipeline, signal);
+            now = 1000;
+            measure.Invoke(scanner, new object[] { pipeline, now });
+            Feed(controller.Recorder, Tone(700, 0.4), true);
+            iqField.SetValue(pipeline, quiet);
+            now = 2400;
+            measure.Invoke(scanner, new object[] { pipeline, now });
+            Check(scanner.State == ScanState.Locked, "renewed signal restarts the release hang");
+            now = 2501;
+            measure.Invoke(scanner, new object[] { pipeline, now });
+            controller.Recorder.Drain();
+            Check(scanner.State == ScanState.Scanning && clips.Count == 1
+                && Math.Abs(clips[0].DurationSec - 1.2) < 0.001,
+                "gap audio and resumed transmission remain in one finalized clip");
+            typeof(SignalScanner).GetMethod("Lock", flags)!.Invoke(scanner, new object[] { 0, 20d });
+            Feed(controller.Recorder, Tone(500, 0.4), true);
+            scanner.Resume();
+            controller.Recorder.Drain();
+            Check(scanner.State == ScanState.Scanning && clips.Count == 2,
+                "manual resume bypasses the extra automatic hang");
+            typeof(SignalScanner).GetMethod("Lock", flags)!.Invoke(scanner, new object[] { 0, 20d });
+            Feed(controller.Recorder, new float[Sr / 10], false);
+            scanner.Resume();
+            controller.Recorder.Drain();
+            Check(SpinWait.SpinUntil(() => controller.Logger.GetLast(50).Any(entry =>
+                entry.Details == "confirmation-silence"), TimeSpan.FromSeconds(5)),
+                "short silent trigger reason is surfaced in robot logs");
+            long key = LockoutPolicy.ChannelKey(146_520_000, 25_000);
+            controller.Store.AddLockout(key, 146_520_000, "short test", "active", DateTime.UtcNow,
+                TimeSpan.FromMilliseconds(500));
+            controller.RefreshLockoutCache();
+            Check(controller.IsAutoLockedOut(146_520_000), "active cooldown is consulted by the scanner");
+            Thread.Sleep(600);
+            Check(!controller.IsAutoLockedOut(146_520_000),
+                "cooldown expires in memory without waiting for the refresh timer");
+            controller.DetachScanner(scanner);
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
     private static void SpeechSkipChecks()
     {
         var silence = new SpeechSkipDetector(Sr);
@@ -734,6 +1033,15 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
             speech.Add(SpeechLike(2));
             speech.Add(Noise(4, 0.5));
             Check(speech.Reason == null, "screener protects speech-like audio for the lock");
+            var weak = new ScreenerDetector(Sr, 4);
+            var weakSpeech = SpeechLike(4);
+            var weakNoise = Noise(4, 0.03, 9);
+            for (int i = 0; i < weakSpeech.Length; i++) weakSpeech[i] = weakSpeech[i] * 0.2f + weakNoise[i];
+            weak.Add(weakSpeech);
+            Check(weak.Reason == null, "screener protects weak modulated speech in noise");
+            var veryWeak = new ScreenerDetector(Sr, 4);
+            veryWeak.Add(SpeechLike(4).Select(sample => sample * 0.0001f).ToArray());
+            Check(veryWeak.Reason == null, "very weak modulated audio is not treated as silence");
             var mixed = new ScreenerDetector(Sr, 4);
             mixed.Add(Tone(1000, 2));
             mixed.Add(Noise(2, 0.5));
@@ -837,6 +1145,19 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
                 Check(!store.HasOpenLockout(screenedKey)
                     && !store.History(screenedKey, DateTime.UtcNow.AddMinutes(-5)).Any(),
                     "screened no-speech clips do not become automatic lockout evidence");
+                rec.Begin(new ClipInfo(319, screenedHz, "NFM", 10), 4);
+                Feed(rec, Tone(1000, 4.3), true);
+                rec.Drain();
+                Check(rec.ScreeningReason == "tone", "retune interruption test has a pending screening decision");
+                rec.PrepareTune(screenedHz);
+                rec.CompleteTune(screenedHz);
+                Feed(rec, Tone(1000, 2), true);
+                rec.Drain();
+                Check(rec.ScreeningReason == null && !rec.TryRejectScreened(out _)
+                    && rec.ScreeningStatus == "continuing: receiver retuned",
+                    "retuning during a lock prevents incomplete audio from being screened out");
+                rec.End("released");
+                rec.Drain();
                 rec.Begin(new ClipInfo(320, screenedHz, "NFM", 10), 4);
                 Feed(rec, Tone(1000, 4.3), true);
                 rec.Drain();
@@ -867,11 +1188,15 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
     private static void SettingsChecks()
     {
         var defaults = new RobotConfig();
-        Check(!defaults.SpeechEarlySkip && defaults.SpeechEarlySkipSeconds == 10, "speech skip is opt-in");
-        var original = new RobotConfig { SpeechEarlySkip = true, SpeechEarlySkipSeconds = 16, TriageMinSpeechRatio = 0.4 };
+        Check(!defaults.SpeechEarlySkip && defaults.SpeechEarlySkipSeconds == 10
+            && !defaults.AnalyzeClips && !defaults.Transcribe && !defaults.Classify,
+            "screening, triage, transcription and classification are opt-in");
+        var original = new RobotConfig { SpeechEarlySkip = true, SpeechEarlySkipSeconds = 16, TriageMinSpeechRatio = 0.4,
+            AnalyzeClips = true, PreRollSeconds = 2, ConfirmationSeconds = 0.4, HangSeconds = 1.5 };
         var json = System.Text.Json.JsonSerializer.Serialize(original);
         var restored = System.Text.Json.JsonSerializer.Deserialize<RobotConfig>(json);
-        Check(restored is { SpeechEarlySkip: true, SpeechEarlySkipSeconds: 16, TriageMinSpeechRatio: 0.4 }, "new settings round trip");
+        Check(restored is { SpeechEarlySkip: true, SpeechEarlySkipSeconds: 16, TriageMinSpeechRatio: 0.4,
+            AnalyzeClips: true, PreRollSeconds: 2, ConfirmationSeconds: 0.4, HangSeconds: 1.5 }, "new settings round trip");
     }
 
     private static void OllamaTimeoutChecks()

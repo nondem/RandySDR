@@ -37,8 +37,12 @@ namespace RandySDR
         public bool AutoThreshold { get; set; } = true;
         /// <summary>Added to the automatic threshold (negative = more sensitive). Default -3 dB for better weak-signal detection.</summary>
         public int AutoTrimDb { get; set; } = -3;
-        /// <summary>Time to wait after retuning before measuring (USB buffers hold old-frequency data).</summary>
+        /// <summary>Minimum time after retuning before measuring, in addition to fresh-frame readiness.</summary>
         public int SettleMs { get; set; } = 120;
+        /// <summary>Number of post-retune I/Q buffers discarded before DSP and measurement.</summary>
+        public int PostRetuneDiscardBuffers { get; set; } = 3;
+        /// <summary>Extra minimum settling time when the receiver's RF path or gain changes.</summary>
+        public int PathChangeExtraSettleMs { get; set; } = 200;
         public HoldMode Hold { get; set; } = HoldMode.UntilSignalDrops;
         public double HoldSeconds { get; set; } = 3;
         public bool AutoSelectMode { get; set; } = true;

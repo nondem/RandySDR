@@ -18,8 +18,7 @@ namespace RandySDR
         private const double WeatherExclusionEndHz = 162_600_000;
         private const double MinAutoDb = 3;
         private const double MaxAutoDb = 40;
-        private const int StartupSettleMs = 1000;
-        private const int BandSettleMs = 1000;
+        private const double V4HfBoundaryHz = 28_800_000;
         private const int SkipRecheckMs = 30_000;
         private const int StreamTimeoutMs = 5_000;
         private const int MaxStreamRecoveries = 3;
@@ -40,8 +39,6 @@ namespace RandySDR
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly Func<long> _now;
         private bool _startupSettling;
-        private long? _startupStartedMs;
-        private int? _startupBufferCount;
 
         private sealed record Hop(double CenterHz, int[] Channels, int RangeIndex);
 
@@ -56,8 +53,11 @@ namespace RandySDR
         private int _lastProgressBuffers;
         private int _streamRecoveries;
         private int _hopIndex;
-        private int _tuneBuffers;
         private long _tuneTimeMs;
+        private long _tuneStartedTimestamp;
+        private bool _cleanFrameRecorded;
+        private double? _lastTunedHz;
+        private int _extraSettleMs;
         private int _lastSeenBuffers;
         private int _lockedChannel = -1;
         private long _lockStartMs;
@@ -88,6 +88,7 @@ namespace RandySDR
         public double LockedStrengthDb { get; private set; }
         public int SweepCount { get; private set; }
         public double LockedHz => _lockedChannel >= 0 ? _channelHz[_lockedChannel] : 0;
+        public double? LastHopToFirstCleanMs { get; private set; }
 
         /// <summary>A new signal was found and the receiver is now tuned to it: (Hz, dB above floor).</summary>
         public event Action<double, double>? SignalLocked;
@@ -99,6 +100,9 @@ namespace RandySDR
         public event Action<float>? QuietChannelMeasured;
         public event Action<string, bool>? StreamProblem;
         public event Action<ScanRange>? RangeChanged;
+        public event Action<double>? TuneStarting;
+        public event Action<double>? TuneCompleted;
+        public Func<double>? AdditionalReleaseHoldSeconds { get; set; }
 
         public SignalScanner(ScanSettings settings, Action<uint> tune, Func<ReceiverPipeline?> pipeline, Func<int> sampleRate)
             : this(settings, tune, pipeline, sampleRate, null)
@@ -122,6 +126,12 @@ namespace RandySDR
             if (pipeline == null)
             {
                 error = "Start streaming before scanning.";
+                return false;
+            }
+            if (_s.SettleMs is < 0 or > 5000 || _s.PostRetuneDiscardBuffers is < 0 or > 16
+                || _s.PathChangeExtraSettleMs is < 0 or > 2000)
+            {
+                error = "Invalid settling settings: settle must be 0-5000 ms, discarded buffers 0-16, and path-change extra 0-2000 ms.";
                 return false;
             }
             
@@ -161,9 +171,7 @@ namespace RandySDR
             if (starting)
             {
                 _startupSettling = true;
-                _startupStartedMs = null;
             }
-            if (_startupSettling) _startupBufferCount = null;
             BeginHop();
             return true;
         }
@@ -172,10 +180,27 @@ namespace RandySDR
         {
             _phase = Phase.Off;
             _startupSettling = false;
-            _startupStartedMs = null;
-            _startupBufferCount = null;
             _bandSettling = false;
             _lockedChannel = -1;
+            Updated?.Invoke();
+        }
+
+        /// <summary>Supply the receiver's current frequency before starting a scan.</summary>
+        public void SetKnownFrequency(double hz)
+        {
+            if (_phase != Phase.Off) throw new InvalidOperationException("Cannot replace the known frequency during a scan.");
+            if (!double.IsFinite(hz) || hz <= 0) throw new ArgumentOutOfRangeException(nameof(hz));
+            _lastTunedHz = hz;
+        }
+
+        /// <summary>Apply a user-initiated gain, AGC, or sampling-path change while holding publication.</summary>
+        public void ApplyReceivePathChange(Action change)
+        {
+            ArgumentNullException.ThrowIfNull(change);
+            if (_phase == Phase.Off) { change(); return; }
+            bool locked = State == ScanState.Locked;
+            _phase = locked ? Phase.SettlingLock : Phase.SettlingHop;
+            IssueTune(CurrentHz, change, forcePathChange: true);
             Updated?.Invoke();
         }
 
@@ -283,13 +308,23 @@ namespace RandySDR
             Updated?.Invoke();
         }
 
-        private void IssueTune(double hz)
+        private void IssueTune(double hz, Action? pathChange = null, bool forcePathChange = false)
         {
             var p = _pipeline();
-            _tuneBuffers = p?.BuffersProcessed ?? 0;
-            _lastSeenBuffers = _tuneBuffers;
-            _tuneTimeMs = _now();
+            bool crossedHfBoundary = _lastTunedHz is double previous
+                && (previous < V4HfBoundaryHz) != (hz < V4HfBoundaryHz);
+            _extraSettleMs = forcePathChange || crossedHfBoundary ? _s.PathChangeExtraSettleMs : 0;
+            _tuneStartedTimestamp = Stopwatch.GetTimestamp();
+            _cleanFrameRecorded = false;
+            TuneStarting?.Invoke(hz);
+            p?.BeginRetune();
+            pathChange?.Invoke();
             _tune((uint)Math.Round(hz));
+            TuneCompleted?.Invoke(hz);
+            p?.CompleteRetune(_s.PostRetuneDiscardBuffers);
+            _lastSeenBuffers = p?.BuffersProcessed ?? 0;
+            _tuneTimeMs = _now();
+            _lastTunedHz = hz;
         }
 
         public void Tick()
@@ -315,26 +350,23 @@ namespace RandySDR
                     if (_phase != Phase.Off) Stop();
                     return;
                 }
-                p.FlushForRetune(clearAudio: true);
                 IssueTune(CurrentHz);
                 StreamProblem?.Invoke($"Receiver stalled; retrying stream reset ({_streamRecoveries}/{MaxStreamRecoveries}).", false);
                 return;
             }
-            if (_startupSettling)
+            long firstClean = p.FirstCleanFrameTimestamp;
+            if (!_cleanFrameRecorded && firstClean >= _tuneStartedTimestamp && p.LastIqData != null)
             {
-                _startupStartedMs ??= now;
-                if (now - _startupStartedMs.Value < StartupSettleMs) return;
-                if (!_startupBufferCount.HasValue)
-                {
-                    _startupBufferCount = p.BuffersProcessed;
-                    return;
-                }
-                if (p.BuffersProcessed - _startupBufferCount.Value < 2) return;
+                LastHopToFirstCleanMs = (firstClean - _tuneStartedTimestamp) * 1000.0 / Stopwatch.Frequency;
+                _cleanFrameRecorded = true;
+            }
+            bool settled = _cleanFrameRecorded && p.LastIqData != null
+                && now - _tuneTimeMs >= _s.SettleMs + _extraSettleMs;
+            if (_startupSettling && settled)
+            {
                 _startupSettling = false;
                 Updated?.Invoke();
             }
-            bool settled = p.BuffersProcessed >= _tuneBuffers + 2
-                && now - _tuneTimeMs >= Math.Max(_s.SettleMs, _bandSettling ? BandSettleMs : 0);
 
             switch (_phase)
             {
@@ -475,7 +507,8 @@ namespace RandySDR
             
             bool release = holdMode switch
             {
-                HoldMode.UntilSignalDrops => now - _lastPresentMs >= holdSeconds * 1000,
+                HoldMode.UntilSignalDrops => now - _lastPresentMs >=
+                    (holdSeconds + Math.Clamp(AdditionalReleaseHoldSeconds?.Invoke() ?? 0, 0, 10)) * 1000,
                 HoldMode.FixedTime => now - _lockStartMs >= holdSeconds * 1000,
                 _ => false
             };

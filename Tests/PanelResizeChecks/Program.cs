@@ -505,9 +505,13 @@ internal static class Program
             Check(scanner.IsStartupSettling && Field<Label>(form, "_lblScanStatus").Text.Contains("Settling"),
                 "The scan status must indicate the initial radio settling period.");
             var clock = Field<System.Diagnostics.Stopwatch>(scanner, "_clock");
-            SetField(scanner, "_startupStartedMs", clock.ElapsedMilliseconds - 1000);
-            scanner.Tick();
-            SetField(pipeline, "_buffersProcessed", pipeline.BuffersProcessed + 2);
+            SetField(scanner, "_tuneTimeMs", clock.ElapsedMilliseconds - 5000);
+            var buffer = Field<ThreadSafeBuffer>(pipeline, "_usbBuffer");
+            int generation = Field<int>(buffer, "_generation");
+            int discard = Field<int>(pipeline, "_discardAfterRetune");
+            var iq = Enumerable.Repeat((byte)128, 8192).ToArray();
+            for (int i = 0; i <= discard; i++)
+                Call(pipeline, "ProcessIqBlock", iq, generation);
             scanner.Tick();
             Check(!scanner.IsStartupSettling && Field<Label>(form, "_lblScanStatus").Text.StartsWith("Scanning"),
                 "The scan status must update when initial settling finishes.");

@@ -25,8 +25,8 @@ namespace RandySDR
                 _filled += count;
                 offset += count;
                 if (_filled != _window.Length) continue;
-                var metrics = ClipAnalyzer.Analyze(_window, _sampleRate);
-                if (metrics.Class is ClipClass.Voice or ClipClass.Uncertain || metrics.SpeechSec >= 0.3)
+                var classification = SignalScreen.Classify(_window, _sampleRate);
+                if (classification is ClipClass.Voice or ClipClass.Uncertain)
                     _speechOrUncertain = true;
                 _screenedSamples += _window.Length;
                 _filled = 0;
@@ -38,8 +38,8 @@ namespace RandySDR
             if (_speechOrUncertain || _screenedSamples < Math.Max(6, seconds) * _sampleRate) return false;
             if (_filled == 0) return true;
             if (_filled < _sampleRate / 4) return false;
-            var partial = ClipAnalyzer.Analyze(_window[.._filled], _sampleRate);
-            if (partial.Class is ClipClass.Voice or ClipClass.Uncertain || partial.SpeechSec >= 0.3)
+            var partial = SignalScreen.Classify(_window[.._filled], _sampleRate);
+            if (partial is ClipClass.Voice or ClipClass.Uncertain)
             {
                 _speechOrUncertain = true;
                 return false;

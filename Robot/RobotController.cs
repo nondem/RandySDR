@@ -8,11 +8,12 @@ namespace RandySDR
     public sealed class RobotController : IDisposable
     {
         private sealed record AiJob(long ClipId, string Path, double Hz, string Mode, long Key);
+        private sealed record AnalysisItem(ClipResult? Clip, double Hz = 0, string? SkipReason = null);
 
         private readonly Func<double> _stepHz;
         private readonly Func<string, CancellationToken, Task<string>> _transcribe;
         private readonly ClipRecorder _recorder;
-        private readonly BlockingCollection<ClipResult> _analysisQueue = new(new ConcurrentQueue<ClipResult>(), 500);
+        private readonly BlockingCollection<AnalysisItem> _analysisQueue = new(new ConcurrentQueue<AnalysisItem>(), 500);
         private readonly AutoResetEvent _aiReady = new(false);
         private readonly object _aiSchedulingGate = new();
         private long _inFlightAiId;
@@ -21,9 +22,10 @@ namespace RandySDR
         private ReceiverPipeline? _pipeline;
         private SignalScanner? _scanner;
         private long _lockCounter = DateTime.UtcNow.Ticks;
-        private HashSet<long> _activeKeys = new();
+        private Dictionary<long, DateTime> _activeKeys = new();
         private DateTime _lastPurge = DateTime.MinValue;
         private long _lostAnalysisClips;
+        private double _hangSeconds;
         public RobotLogger Logger { get; }
 
         public RobotConfig Config { get; }
@@ -54,11 +56,12 @@ namespace RandySDR
             _transcribe = transcribe ?? Whisper.TranscribeAsync;
             Ollama = new OllamaClient(() => Config);
             _recorder = new ClipRecorder(() => Config.ClipFolder, () => Config.MaxClipSeconds, () => Config.MinFreeGb,
-                () => Config.SpeechEarlySkip, () => Config.SpeechEarlySkipSeconds);
+                () => Config.SpeechEarlySkip, () => Config.SpeechEarlySkipSeconds,
+                preRollSeconds: () => Config.PreRollSeconds, confirmationSeconds: () => Config.ConfirmationSeconds);
             Logger = new RobotLogger(config.ClipFolder, "robot-log.txt");
             _recorder.ClipCompleted += r =>
             {
-                if (!_analysisQueue.TryAdd(r))
+                if (!_analysisQueue.TryAdd(new AnalysisItem(r)))
                 {
                     Interlocked.Increment(ref _lostAnalysisClips);
                     Logger.LogError("RobotController", "Analysis queue full; clip not indexed", r.Path);
@@ -68,6 +71,7 @@ namespace RandySDR
                     Logger.LogInfo("ClipRecorder", $"Clip completed: {Path.GetFileName(r.Path)} ({r.Info.Hz / 1e6:F3} MHz)");
                 }
             };
+            _recorder.ClipDropped += (info, reason) => LogAutomaticSkip(info.Hz, reason);
             
             // Log startup for debugging
             Logger.LogInfo("RobotController", "RobotController initialized", 
@@ -91,9 +95,22 @@ namespace RandySDR
         public void ApplyConfig()
         {
             _recorder.InvalidateSpeechSkip();
+            _recorder.ClearPreRoll();
+            if (!double.IsFinite(Config.PreRollSeconds) || Config.PreRollSeconds < 0 || Config.PreRollSeconds > 5)
+                Logger.LogWarn("RobotController", "Invalid pre-roll duration; capture disabled", $"Expected 0 to 5 seconds, got {Config.PreRollSeconds}");
+            if (!double.IsFinite(Config.ConfirmationSeconds) || Config.ConfirmationSeconds < 0 || Config.ConfirmationSeconds > 2)
+                Logger.LogWarn("RobotController", "Invalid confirmation duration; using 0.25 seconds", $"Expected 0 to 2 seconds, got {Config.ConfirmationSeconds}");
+            if (!double.IsFinite(Config.HangSeconds) || Config.HangSeconds < 0 || Config.HangSeconds > 10)
+            {
+                Logger.LogWarn("RobotController", "Invalid release hang; using zero",
+                    $"Expected 0 to 10 seconds, got {Config.HangSeconds}");
+                _hangSeconds = 0;
+            }
+            else _hangSeconds = Config.HangSeconds;
             if (_pipeline != null)
                 _pipeline.AudioTap = _scanner != null && Config.RecordClips ? _recorder.Enqueue : null;
             if (!Config.RecordClips && _recorder.IsRecording) _recorder.End("recording-off");
+            if (!Config.RecordClips) _recorder.PrepareTune(double.NaN);
         }
 
         public void AttachScanner(SignalScanner scanner)
@@ -103,6 +120,9 @@ namespace RandySDR
             _scanner = scanner;
             scanner.SignalLocked += OnSignalLocked;
             scanner.SignalReleased += OnSignalReleased;
+            scanner.TuneStarting += _recorder.PrepareTune;
+            scanner.TuneCompleted += _recorder.CompleteTune;
+            scanner.AdditionalReleaseHoldSeconds = () => _hangSeconds;
             scanner.ExtraLockout = IsAutoLockedOut;
             ApplyConfig();
         }
@@ -112,6 +132,10 @@ namespace RandySDR
             if (!ReferenceEquals(_scanner, scanner)) return;
             scanner.SignalLocked -= OnSignalLocked;
             scanner.SignalReleased -= OnSignalReleased;
+            scanner.TuneStarting -= _recorder.PrepareTune;
+            scanner.TuneCompleted -= _recorder.CompleteTune;
+            scanner.AdditionalReleaseHoldSeconds = null;
+            _recorder.PrepareTune(double.NaN);
             scanner.ExtraLockout = null;
             _scanner = null;
             if (_recorder.IsRecording) _recorder.End("scan-stopped");
@@ -137,6 +161,12 @@ namespace RandySDR
         /// <summary>Call when scanning stops, the device closes, or the user takes manual control.</summary>
         public void EndRecording(string reason) => _recorder.End(reason);
 
+        public void LogAutomaticSkip(double hz, string reason)
+        {
+            if (!_analysisQueue.TryAdd(new AnalysisItem(null, hz, reason)))
+                Logger.LogWarn("RobotController", "Skip diagnostic queue full", $"{hz / 1e6:F4} MHz: {reason}");
+        }
+
         public bool EarlySkipDue =>
             (Config.EarlySkip && _recorder.IsRecording
             && _recorder.SquelchInactiveFor(Config.EarlySkipSeconds))
@@ -147,14 +177,16 @@ namespace RandySDR
         public bool IsAutoLockedOut(double hz)
         {
             if (Config.LockoutMode == AutoLockoutMode.Off) return false;
-            var keys = _activeKeys;
-            return keys.Count > 0 && keys.Contains(LockoutPolicy.ChannelKey(hz, _stepHz()));
+            var keys = Volatile.Read(ref _activeKeys);
+            return keys.TryGetValue(LockoutPolicy.ChannelKey(hz, _stepHz()), out var expiry) && expiry > DateTime.UtcNow;
         }
 
         public void RefreshLockoutCache()
         {
             Store.ExpireLockouts(DateTime.UtcNow);
-            _activeKeys = Store.Lockouts("active").Select(l => l.Key).ToHashSet();
+            var keys = Store.Lockouts("active").GroupBy(l => l.Key)
+                .ToDictionary(g => g.Key, g => g.Max(l => l.ExpiresUtc));
+            Volatile.Write(ref _activeKeys, keys);
         }
 
         public void AcceptSuggestion(long lockoutId)
@@ -182,7 +214,8 @@ namespace RandySDR
             if (!LockoutPolicy.ShouldPropose(history, voice, now, out var reason)) return;
 
             bool auto = Config.LockoutMode == AutoLockoutMode.Auto;
-            Store.AddLockout(key, hz, reason, auto ? "active" : "suggested", now);
+            Store.AddLockout(key, hz, reason, auto ? "active" : "suggested", now,
+                auto ? LockoutPolicy.AutoCooldown : null);
             Store.Log(auto ? "auto-lockout" : "suggest-lockout", key, $"{hz / 1e6:F4} MHz: {reason}");
             RefreshLockoutCache();
         }
@@ -257,16 +290,18 @@ namespace RandySDR
             try
             {
                 Logger.LogInfo("RobotController", "Analysis loop started");
-                foreach (var r in _analysisQueue.GetConsumingEnumerable())
+                foreach (var item in _analysisQueue.GetConsumingEnumerable())
                 {
                     try 
                     { 
-                        ProcessClip(r); 
+                        if (item.Clip is { } clip) ProcessClip(clip);
+                        else Logger.LogInfo("ScreenerBot", $"Automatically skipped {item.Hz / 1e6:F4} MHz",
+                            item.SkipReason == "confirmation-silence" ? item.SkipReason : $"{item.SkipReason}; retry in 30 seconds");
                     }
                     catch (Exception ex)
                     {
                         Interlocked.Increment(ref _lostAnalysisClips);
-                        Logger.LogError("RobotController", $"Clip analysis failed", $"{Path.GetFileName(r.Path)}: {ex.Message}");
+                        Logger.LogError("RobotController", "Clip processing failed", $"{item.Clip?.Path ?? item.SkipReason}: {ex.Message}");
                     }
                 }
             }
@@ -276,14 +311,14 @@ namespace RandySDR
         private void ProcessClip(ClipResult r)
         {
             long key = LockoutPolicy.ChannelKey(r.Info.Hz, r.Info.ScanStepHz ?? _stepHz());
-            var options = new ClipAnalyzerOptions(Config.TriageMinSpeechSeconds, Config.TriageMinSpeechRatio, Config.TriageMaxCarrierRatio);
-            
-            Logger.LogDebug("ClipAnalyzer", $"Starting analysis for {Path.GetFileName(r.Path)}", 
-                $"Frequency: {r.Info.Hz / 1e6:F3} MHz, Mode: {r.Info.Mode}, Duration: {r.DurationSec:F2}s");
-            
-            ClipMetrics? m = r.Deleted ? null : ClipAnalyzer.AnalyzeFile(r.Path, options);
+            ClipMetrics? m = null;
+            if (!r.Deleted && Config.AnalyzeClips)
+            {
+                var options = new ClipAnalyzerOptions(Config.TriageMinSpeechSeconds, Config.TriageMinSpeechRatio, Config.TriageMaxCarrierRatio);
+                m = ClipAnalyzer.AnalyzeFile(r.Path, options);
+            }
             bool screened = r.EndReason.StartsWith("screened-", StringComparison.Ordinal);
-            bool transcribe = m != null && Config.Transcribe;
+            bool transcribe = !r.Deleted && Config.Transcribe;
             long id = Store.InsertClip(r, m, key, transcribe);
 
             if (m != null)
@@ -293,7 +328,7 @@ namespace RandySDR
             }
             else
             {
-                Logger.LogWarn("ClipAnalyzer", "Analysis skipped (deleted clip)", $"Clip ID: {id}");
+                Logger.LogDebug("ClipAnalyzer", "Analysis skipped", $"Clip ID: {id}; {(r.Deleted ? "deleted" : "disabled")}");
             }
 
             if (DateTime.UtcNow - _lastPurge > TimeSpan.FromHours(6))
@@ -480,6 +515,7 @@ namespace RandySDR
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             if (_pipeline != null) _pipeline.AudioTap = null;
+            if (_scanner != null) DetachScanner(_scanner);
             _recorder.End("shutdown");
             _recorder.Dispose();
             _analysisQueue.CompleteAdding();

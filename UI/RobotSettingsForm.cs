@@ -30,6 +30,8 @@ namespace RandySDR
         private readonly NumericUpDown _voiceDays = Num(0, 1, 3650, 1), _junkDays = Num(0, 1, 3650, 1);
         private readonly NumericUpDown _maxClip = Num(0, 10, 3600, 10), _minFree = Num(1, 0, 10000, 1), _earlySkip = Num(1, 1, 60, 0.5m);
         private readonly NumericUpDown _speechSkipSeconds = Num(0, 6, 120, 1);
+        private readonly NumericUpDown _preRoll = Num(2, 0, 5, 0.25m), _confirm = Num(2, 0, 2, 0.05m), _hang = Num(2, 0, 10, 0.25m);
+        private readonly CheckBox _analyzeClips = new() { Text = "Enable heuristic clip triage", AutoSize = true };
         private readonly CheckBox _speechSkip = new() { Text = "Enable experimental speech-based early skip", AutoSize = true };
         private readonly NumericUpDown _triageSeconds = Num(2, 0.1m, 10, 0.1m), _triageVoice = Num(2, 0.01m, 1, 0.01m), _triageCarrier = Num(2, 0, 1, 0.01m);
         private readonly CheckBox _think = new() { Text = "Let the model \"think\" first (slower; for reasoning models)", AutoSize = true };
@@ -73,7 +75,6 @@ namespace RandySDR
             CancelButton = cancel;
 
             LoadValues(robot.Config);
-            Shown += async (_, _) => await RefreshModelsAsync();
             FormClosed += (_, _) => _refreshCts?.Cancel();
         }
 
@@ -187,6 +188,9 @@ namespace RandySDR
             Row(g, "Keep carrier/noise clips (days)", _junkDays);
             Row(g, "Max clip length (s)", _maxClip, "Long transmissions are split at this length.");
             Row(g, "Stop recording below (GB free)", _minFree);
+            Row(g, "Pre-roll (s)", _preRoll, "Keeps only audio captured on the same tuned frequency.");
+            Row(g, "Confirmation dwell (s)", _confirm, "Delays file creation; short uncertain transmissions are retained.");
+            Row(g, "Extra release hang (s)", _hang, "Holds the tuned channel after signal loss in Until signal drops mode.");
             Row(g, "Squelch early-skip (s)", _earlySkip, "Time before skipping a lock that has almost no open-squelch audio; enable it on the Scan Robot card.");
             Row(g, "", _speechSkip, "Experimental: may miss weak or delayed speech. Stops evaluating a lock after speech-like or uncertain audio or dropped blocks.");
             Row(g, "No-speech screening (s)", _speechSkipSeconds, "Minimum captured audio screened before skipping. Detection is heuristic, not a guarantee of no voice.");
@@ -198,6 +202,7 @@ namespace RandySDR
         {
             var page = new TabPage("Audio triage");
             var g = Grid();
+            Row(g, "", _analyzeClips, "Optional post-recording ClipAnalyzer triage; disabled by default.");
             Row(g, "Minimum voice seconds", _triageSeconds, "Minimum speech-like audio to label a clip voice.");
             Row(g, "Minimum voice ratio", _triageVoice, "Fraction of the clip that must sound speech-like.");
             Row(g, "Maximum carrier ratio", _triageCarrier, "Below this speech-like fraction, clips may be labeled carrier or noise. Higher values can miss voice.");
@@ -597,6 +602,10 @@ namespace RandySDR
             _junkDays.Value = Clamp(_junkDays, c.CarrierRetentionDays);
             _maxClip.Value = Clamp(_maxClip, c.MaxClipSeconds);
             _minFree.Value = Clamp(_minFree, (decimal)c.MinFreeGb);
+            _preRoll.Value = Clamp(_preRoll, (decimal)c.PreRollSeconds);
+            _confirm.Value = Clamp(_confirm, (decimal)c.ConfirmationSeconds);
+            _hang.Value = Clamp(_hang, (decimal)c.HangSeconds);
+            _analyzeClips.Checked = c.AnalyzeClips;
             _earlySkip.Value = Clamp(_earlySkip, (decimal)c.EarlySkipSeconds);
             _speechSkip.Checked = c.SpeechEarlySkip;
             _speechSkipSeconds.Value = Clamp(_speechSkipSeconds, (decimal)c.SpeechEarlySkipSeconds);
@@ -648,6 +657,10 @@ namespace RandySDR
             c.CarrierRetentionDays = (int)_junkDays.Value;
             c.MaxClipSeconds = (int)_maxClip.Value;
             c.MinFreeGb = (double)_minFree.Value;
+            c.PreRollSeconds = (double)_preRoll.Value;
+            c.ConfirmationSeconds = (double)_confirm.Value;
+            c.HangSeconds = (double)_hang.Value;
+            c.AnalyzeClips = _analyzeClips.Checked;
             c.EarlySkipSeconds = (double)_earlySkip.Value;
             c.SpeechEarlySkip = _speechSkip.Checked;
             c.SpeechEarlySkipSeconds = (double)_speechSkipSeconds.Value;

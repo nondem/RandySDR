@@ -7,8 +7,21 @@ internal static class Program
     private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
 
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        if (args.Contains("--settling-only"))
+        {
+            Console.WriteLine("Checking startup settling...");
+            CheckStartupSettling();
+            Console.WriteLine("Checking band handoffs...");
+            CheckMultipleRangeHandoffs();
+            Console.WriteLine("Checking watchdog...");
+            CheckAutomaticRetryAndWatchdog();
+            Console.WriteLine("Checking retune generations...");
+            CheckRetuneGeneration();
+            Console.WriteLine("Settling checks passed.");
+            return;
+        }
         CheckStartupSettling();
         CheckMultipleRangeHandoffs();
         CheckHoldBehavior();
@@ -76,18 +89,19 @@ internal static class Program
             var row = clipList.Items.Cast<ListViewItem>().Single(i => (long)i.Tag! == clipId);
             Check(clipList.MultiSelect && clipList.CheckBoxes, "Clip list must support multiple selection and delete marks.");
             Check(clipList.Columns.Cast<ColumnHeader>().Select(c => c.Text).SequenceEqual(
-                new[] { "Mark", "Time", "MHz", "Class", "Sec", "Status", "Category", "Urgency", "Transcript" })
+                new[] { "Mark", "Time", "MHz", "Class", "Sec", "Status", "Category", "Urgency", "Band / Use", "Transcript" })
                 && row.SubItems.Count == clipList.Columns.Count,
                 "Each clip value must have its matching visible column.");
             Check(clipList.Columns[5].Text == "Status" && row.SubItems[3].Text == "CARRIER"
-                && row.SubItems[5].Text == "non-voice" && row.SubItems[8].Text == "",
+                && row.SubItems[5].Text == "non-voice" && row.SubItems[8].Text == "2m • Simplex call"
+                && clipList.Columns[8].Text == "Band / Use" && row.SubItems[9].Text == "",
                 "Clip list must show the non-voice result and status separately from the transcript.");
             robot.Store.SetTranscript(clipId, "test transcript");
             robot.Store.SetClassification(clipId, "amateur", 0, "test", 0.8);
             Call(form, "RefreshRobotLists");
             row = clipList.Items.Cast<ListViewItem>().Single(i => (long)i.Tag! == clipId);
             Check(row.SubItems[5].Text == "classified" && row.SubItems[6].Text == "amateur"
-                && row.SubItems[8].Text == "test transcript" && clipList.Columns[8].Text == "Transcript",
+                && row.SubItems[9].Text == "test transcript" && clipList.Columns[9].Text == "Transcript",
                 "Clip status must remain visible alongside a transcript.");
             _ = clipList.Handle;
             row.Checked = true;
@@ -305,24 +319,22 @@ internal static class Program
         settings.AutoThreshold = true;
         Check(scanner.EffectiveThresholdDb == 17, "Each band must use only its own learned detection threshold.");
         settings.AutoThreshold = false;
-        SetField(pipeline, "_buffersProcessed", 1);
-        now = 999;
+        PublishFresh(pipeline, noise);
+        now = 119;
         scanner.Tick();
         Check(scanner.IsBandSettling && scanner.CurrentHz == 136_300_000,
-            "The next range must not be measured before the one-second handoff delay.");
-        now = 1000;
-        scanner.Tick();
-        Check(scanner.IsBandSettling, "The handoff must also wait for two fresh buffers.");
-        SetField(pipeline, "_buffersProcessed", 2);
+            "The next range must respect the configured minimum handoff delay.");
+        now = 120;
         scanner.Tick();
         Check(!scanner.IsBandSettling && scanner.CurrentHz == 136_325_000,
-            "Scanning must resume after the handoff delay and fresh buffers.");
-        now = 1120;
-        SetField(pipeline, "_buffersProcessed", 4);
+            "A same-path band handoff resumes after the floor and a fresh frame.");
+        now = 240;
+        PublishFresh(pipeline, noise);
         scanner.Tick();
         Check(scanner.CurrentRange == ranges[2] && scanner.IsBandSettling && scanner.CurrentStepHz == 10_000,
             "The CB handoff must retain its own channel plan and step.");
         SetField(scanner, "_hopIndex", 228);
+        SetField(pipeline, "_lastIqData", noise);
         Call(scanner, "MeasureHop", pipeline);
         Check(scanner.CurrentRange == ranges[0] && scanner.SweepCount == 1 && scanner.IsBandSettling,
             "A completed multi-band sweep must return to the first band and settle again.");
@@ -580,32 +592,26 @@ internal static class Program
             signal[2 * i] = (byte)Math.Round(127.5 + 80 * Math.Cos(phase));
             signal[2 * i + 1] = (byte)Math.Round(127.5 + 80 * Math.Sin(phase));
         }
-        SetField(pipeline, "_lastIqData", signal);
         Check(scanner.Start(out string error), $"Scanner failed to start: {error}");
         Check(scanner.IsStartupSettling && scanner.State == ScanState.Scanning,
             "A new scan must enter the startup settling state.");
-        scanner.Tick();
-        SetField(pipeline, "_buffersProcessed", 10);
-        now = 999;
+        PublishFresh(pipeline, signal);
+        now = 119;
         scanner.Tick();
         Check(scanner.IsStartupSettling && scanner.State == ScanState.Scanning && locks == 0
             && quietMeasurements == 0 && scanner.Strength.All(double.IsNaN),
-            "No detection or measurement may occur before the one-second startup delay.");
-        now = 1000;
-        scanner.Tick();
-        Check(scanner.IsStartupSettling && locks == 0, "Startup must wait for buffers received after the delay.");
-        SetField(pipeline, "_buffersProcessed", 11);
-        scanner.Tick();
-        Check(scanner.IsStartupSettling && locks == 0, "One fresh buffer is insufficient.");
-        SetField(pipeline, "_buffersProcessed", 12);
+            "No detection or measurement may occur before the configured startup floor.");
+        now = 120;
         scanner.Tick();
         Check(!scanner.IsStartupSettling && scanner.State == ScanState.Locked && locks == 1,
-            "A strong signal must be detectable after the delay and two fresh buffers.");
+            "A strong signal must be detectable after the floor and a post-discard frame.");
 
         scanner.Resume();
         Check(!scanner.IsStartupSettling && scanner.State == ScanState.Scanning,
             "Resume must not restart the startup delay.");
-        SetField(pipeline, "_buffersProcessed", 14);
+        var noise = new byte[8192];
+        new Random(23).NextBytes(noise);
+        PublishFresh(pipeline, noise);
         now += 119;
         scanner.Tick();
         Check(scanner.CurrentHz == 100_300_000, "Resume must still respect the per-hop settling time.");
@@ -620,23 +626,21 @@ internal static class Program
             "Stopping must cancel startup settling.");
         Check(scanner.Start(out error) && scanner.IsStartupSettling,
             "Starting a new scan after stopping must reapply startup settling.");
-        scanner.Tick();
-        now += 500;
+        now += 50;
         Check(scanner.Start(out error) && scanner.IsStartupSettling,
-            "Replanning during startup must keep the original settling period.");
-        now += 500;
+            "Replanning during startup must wait for the new retune.");
+        PublishFresh(pipeline, noise);
+        now += 119;
         scanner.Tick();
-        SetField(pipeline, "_buffersProcessed", 16);
+        Check(scanner.IsStartupSettling, "Replanning must respect the new retune's minimum floor.");
+        now++;
         scanner.Tick();
-        Check(!scanner.IsStartupSettling, "Replanning during startup must not restart the one-second timer.");
+        Check(!scanner.IsStartupSettling, "Replanning proceeds after the new retune is ready.");
         scanner.Stop();
         settings.SettleMs = 1500;
         now = 0;
         Check(scanner.Start(out error), "Scanner should start with a longer per-hop settling time.");
-        scanner.Tick();
-        now = 1000;
-        scanner.Tick();
-        SetField(pipeline, "_buffersProcessed", 18);
+        PublishFresh(pipeline, signal);
         now = 1499;
         scanner.Tick();
         Check(scanner.State == ScanState.Scanning, "Startup must not bypass a longer per-hop settling time.");
@@ -683,6 +687,7 @@ internal static class Program
         Check(scanner.State == ScanState.Scanning, "Automatic skip blocks a continuous carrier during cooldown.");
         SetField(scanner, "_hopIndex", 0);
         now = 30_000;
+        SetField(pipeline, "_lastIqData", signal);
         Call(scanner, "MeasureHop", pipeline);
         Check(scanner.State == ScanState.Locked, "A continuous carrier is reconsidered when cooldown expires.");
         scanner.Stop();
@@ -732,6 +737,15 @@ internal static class Program
 
     private static void SetField(object instance, string name, object value) =>
         instance.GetType().GetField(name, PrivateInstance)!.SetValue(instance, value);
+
+    private static void PublishFresh(ReceiverPipeline pipeline, byte[] iq)
+    {
+        var buffer = Field<ThreadSafeBuffer>(pipeline, "_usbBuffer");
+        int generation = Field<int>(buffer, "_generation");
+        int discard = Field<int>(pipeline, "_discardAfterRetune");
+        for (int i = 0; i <= discard; i++)
+            Call(pipeline, "ProcessIqBlock", iq, generation);
+    }
 
     private static void CheckPresetModes(Form1 form, CheckedPresetList presets, CheckBox auto, ScanSettings settings)
     {

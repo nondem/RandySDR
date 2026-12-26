@@ -17,6 +17,7 @@ namespace RandySDR
         private CheckedPresetList _lstPresets = null!;
         private ComboBox _cmbMethod = null!, _cmbHold = null!;
         private NumericUpDown _numStart = null!, _numStop = null!, _numStep = null!, _numHold = null!, _numSettle = null!;
+        private NumericUpDown _numDiscardBuffers = null!, _numPathSettle = null!;
         private TrackBar _trackThreshold = null!;
         private Label _lblThreshold = null!, _lblScanStatus = null!;
         private CheckBox _chkAutoMode = null!, _chkLog = null!, _chkAutoThreshold = null!;
@@ -86,6 +87,12 @@ namespace RandySDR
                 Width = 120,
                 Dock = DockStyle.None
             };
+            _numDiscardBuffers = NewNumeric(0, 0m, 16m, 1m);
+            _numPathSettle = NewNumeric(0, 0m, 2000m, 10m);
+            var settleTip = new ToolTip();
+            settleTip.SetToolTip(_numSettle, "Minimum wait after tuning; a fresh frame is also required.");
+            settleTip.SetToolTip(_numDiscardBuffers, "Post-retune I/Q buffers discarded before audio or spectrum processing.");
+            settleTip.SetToolTip(_numPathSettle, "Additional minimum wait for V4 HF boundary or gain, AGC, or sampling-path changes.");
             _chkAutoMode = new CheckBox { Text = "Auto-select mode by band", AutoSize = true, Margin = new Padding(0, 2, 16, 2) };
             _chkLog = new CheckBox { Text = "Log detections", AutoSize = true, Margin = new Padding(0, 2, 0, 2) };
             var checks = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 0) };
@@ -129,7 +136,8 @@ namespace RandySDR
                 _lblSquelchLinkStatus));
             var behaveRow = FieldRow(("When a signal is found", _cmbHold),
                 ("Hold / drop time (s)", _numHold), ("Settle time (ms)", _numSettle));
-            _cardBehave = AddScanCard("Behaviour", Stack(behaveRow, checks));
+            _cardBehave = AddScanCard("Behaviour", Stack(behaveRow,
+                FieldRow(("Discard I/Q buffers", _numDiscardBuffers), ("Path-change extra (ms)", _numPathSettle)), checks));
             _cardControl = AddScanCard("Scan Control", Stack(
                 ButtonRow(_btnScanToggle, _btnRobotScan),
                 ButtonRow(_btnResume, _btnLockout), _lblScanStatus));
@@ -147,7 +155,7 @@ namespace RandySDR
                     if (!_loadingScanUi && _lstPresets.PresetIndex != 0) _lstPresets.SetCheckedIndices(Array.Empty<int>());
                     ReadScanSettingsFromUi();
                 };
-            foreach (var n in new[] { _numHold, _numSettle })
+            foreach (var n in new[] { _numHold, _numSettle, _numDiscardBuffers, _numPathSettle })
                 n.ValueChanged += (_, _) => ReadScanSettingsFromUi();
             _cmbMethod.SelectedIndexChanged += (_, _) => ReadScanSettingsFromUi();
             _cmbHold.SelectedIndexChanged += (_, _) => ReadScanSettingsFromUi();
@@ -334,6 +342,8 @@ namespace RandySDR
             _trackThreshold.Value = Math.Clamp(s.ThresholdDb, _trackThreshold.Minimum, _trackThreshold.Maximum);
             _numHold.Value = Math.Clamp((decimal)s.HoldSeconds, _numHold.Minimum, _numHold.Maximum);
             _numSettle.Value = Math.Clamp(s.SettleMs, (int)_numSettle.Minimum, (int)_numSettle.Maximum);
+            _numDiscardBuffers.Value = Math.Clamp(s.PostRetuneDiscardBuffers, (int)_numDiscardBuffers.Minimum, (int)_numDiscardBuffers.Maximum);
+            _numPathSettle.Value = Math.Clamp(s.PathChangeExtraSettleMs, (int)_numPathSettle.Minimum, (int)_numPathSettle.Maximum);
             _chkAutoMode.Checked = s.AutoSelectMode;
             _chkLog.Checked = s.LogDetections;
             _chkAutoThreshold.Checked = s.AutoThreshold;
@@ -389,6 +399,8 @@ namespace RandySDR
             s.AutoTrimDb = (int)_numAutoTrim.Value;
             s.HoldSeconds = (double)_numHold.Value;
             s.SettleMs = (int)_numSettle.Value;
+            s.PostRetuneDiscardBuffers = (int)_numDiscardBuffers.Value;
+            s.PathChangeExtraSettleMs = (int)_numPathSettle.Value;
             s.AutoSelectMode = _chkAutoMode.Checked;
             s.LogDetections = _chkLog.Checked;
             s.LinkSquelch = _chkLinkSquelch.Checked;
@@ -497,11 +509,15 @@ namespace RandySDR
             ReadScanSettingsFromUi();
             _scanner ??= CreateScanner();
             _scanOriginalMHz = numFrequency.Value;
+            _scanner.SetKnownFrequency((double)_scanOriginalMHz * 1_000_000);
             _robotScanActive = useRobot;
             if (useRobot) _robot!.AttachScanner(_scanner);
 
+            // Wideband hops need the full tuner bandwidth before the initial retune and flush.
+            _sdr?.SetTunerBandwidth(0);
             if (!_scanner.Start(out string error, SelectedScanRanges()))
             {
+                _sdr?.SetTunerBandwidth((uint)numTunerBandwidth.Value * 1000);
                 if (useRobot) _robot!.DetachScanner(_scanner);
                 _robotScanActive = false;
                 UpdateScanUi();
@@ -512,8 +528,6 @@ namespace RandySDR
             if (_scanSettings.AutoSelectMode) SelectModeForBand(_scanner.CurrentRange!.StartMHz);
             _noiseFloorDb = float.NaN;
             ApplyLinkedSquelch();
-            // Wideband hops span ~1.9 MHz; a narrow tuner IF filter (default 200 kHz) would attenuate all but the middle of each hop.
-            _sdr?.SetTunerBandwidth(0);
             _scanTimer.Start();
             RefreshScanMute();
             UpdateScanUi();
@@ -521,7 +535,7 @@ namespace RandySDR
 
         private SignalScanner CreateScanner()
         {
-            var sc = new SignalScanner(_scanSettings, hz => RetuneRadio(hz), () => _pipeline,
+            var sc = new SignalScanner(_scanSettings, hz => RetuneRadio(hz, flush: false), () => _pipeline,
                 () => (int)(numSampleRate.Value * 1_000_000m));
             sc.SignalLocked += OnScanLocked;
             sc.Updated += OnScanUpdated;
@@ -568,8 +582,9 @@ namespace RandySDR
             if (_scanSettings.AutoSelectMode)
                 SelectModeForBand((double)mhz);
 
-            numFrequency.Value = Math.Clamp(mhz, numFrequency.Minimum, numFrequency.Maximum);
-            RetuneRadio((uint)Math.Round(hz));
+            _updatingScanFrequency = true;
+            try { numFrequency.Value = Math.Clamp(mhz, numFrequency.Minimum, numFrequency.Maximum); }
+            finally { _updatingScanFrequency = false; }
             RefreshScanMute();
 
             string channel = (_scanner?.CurrentRange?.UseCbChannels ?? _scanSettings.UseCbChannels) && CbChannels.TryGetChannel(hz, out var cb) ? cb.Label : "";

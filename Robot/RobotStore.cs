@@ -9,7 +9,7 @@ namespace RandySDR
         int Urgency, string Summary, double Confidence, bool Starred, bool Wrong, bool Deleted, string Status,
         // Additional analysis fields for traffic/pattern analysis
         double? RmsDb, double? SpeechRatio, double? ToneRatio, double? MeanFlatness,
-        DateTime? ClassifiedAt, long? LockoutId, string EndReason = "");
+        DateTime? ClassifiedAt, long? LockoutId, string EndReason = "", string BandContext = "");
 
     public sealed record AutoLockoutRow(long Id, long Key, double Hz, string Reason, DateTime CreatedUtc, DateTime ExpiresUtc, string Status);
 
@@ -75,7 +75,7 @@ WHERE Status='analyzed' AND Class='UNCERTAIN' AND Transcript='' AND Category='';
             {
                 ("RmsDb", "REAL"), ("SpeechRatio", "REAL"), ("ToneRatio", "REAL"),
                 ("MeanFlatness", "REAL"), ("ClassifiedAt", "TEXT"), ("LockoutId", "INTEGER"),
-                ("EndReason", "TEXT NOT NULL DEFAULT ''"),
+                ("EndReason", "TEXT NOT NULL DEFAULT ''"), ("BandContext", "TEXT NOT NULL DEFAULT ''"),
                 ("AiAttempts", "INTEGER NOT NULL DEFAULT 0"), ("AiRetryUtc", "TEXT")
             })
             {
@@ -117,19 +117,19 @@ WHERE Status='analyzed' AND Class='UNCERTAIN' AND Transcript='' AND Category='';
         {
             lock (_gate)
             {
-                Exec(@"INSERT INTO Clips(Path,StartUtc,Hz,Mode,LockId,Key,DurationSec,Class,SpeechSec,Deleted,Status,RmsDb,SpeechRatio,ToneRatio,MeanFlatness,ClassifiedAt,LockoutId,EndReason)
-VALUES($p,$s,$hz,$m,$l,$k,$d,$c,$sp,$del,$st,$rms,$sr,$tr,$mf,$ca,$lo,$end)",
+                Exec(@"INSERT INTO Clips(Path,StartUtc,Hz,Mode,LockId,Key,DurationSec,Class,SpeechSec,Deleted,Status,RmsDb,SpeechRatio,ToneRatio,MeanFlatness,ClassifiedAt,LockoutId,EndReason,BandContext)
+VALUES($p,$s,$hz,$m,$l,$k,$d,$c,$sp,$del,$st,$rms,$sr,$tr,$mf,$ca,$lo,$end,$band)",
                     ("$p", c.Path), ("$s", Iso(c.StartUtc)), ("$hz", c.Info.Hz), ("$m", c.Info.Mode), ("$l", c.Info.LockId), ("$k", key),
-                    ("$d", c.DurationSec), ("$c", m?.Class.ToString().ToUpperInvariant() ?? "SHORT"), ("$sp", m?.SpeechSec ?? 0),
+                    ("$d", c.DurationSec), ("$c", m?.Class.ToString().ToUpperInvariant() ?? (c.Deleted ? "SHORT" : "UNCERTAIN")), ("$sp", m?.SpeechSec ?? 0),
                     ("$del", c.Deleted ? 1 : 0),
-                    ("$st", c.Deleted ? "short" : awaitingAi ? "ai-queued" : c.EndReason.StartsWith("screened-", StringComparison.Ordinal) ? c.EndReason : m?.Class switch
+                    ("$st", c.Deleted ? "short" : awaitingAi ? "ai-queued" : c.EndReason.StartsWith("screened-", StringComparison.Ordinal) ? c.EndReason : m == null ? "analysis-disabled" : m.Class switch
                     {
                         ClipClass.Carrier or ClipClass.Noise or ClipClass.Tone => "non-voice",
                         ClipClass.Uncertain => "inconclusive",
                         _ => "analyzed"
                     }),
                     ("$rms", m?.RmsDb), ("$sr", m?.SpeechRatio), ("$tr", m?.ToneRatio), ("$mf", m?.MeanFlatness),
-                    ("$ca", null), ("$lo", null), ("$end", c.EndReason));
+                    ("$ca", null), ("$lo", null), ("$end", c.EndReason), ("$band", BandChannelLookup.Format(c.Info.Hz)));
                 using var cmd = _db.CreateCommand();
                 cmd.CommandText = "SELECT last_insert_rowid()";
                 return (long)(cmd.ExecuteScalar() ?? 0L);
@@ -199,7 +199,7 @@ Summary='', Confidence=0, ClassifiedAt=NULL WHERE Id=$i AND Deleted=0", ("$t", t
             Query($"SELECT {ClipCols},AiAttempts FROM Clips WHERE Deleted=0 AND "
                 + "(Status IN ('ai-queued','ai-queue-full') OR (Status IN ('ai-failed','audio-unavailable') "
                 + "AND (AiRetryUtc IS NULL OR AiRetryUtc<=$t))) ORDER BY Id LIMIT 1",
-                r => (MapClip(r), r.GetInt32(26)), ("$t", Iso(nowUtc)))
+                r => (MapClip(r), r.GetInt32(27)), ("$t", Iso(nowUtc)))
                 .Select(x => ((ClipRow Clip, int Attempts)?)x).FirstOrDefault();
 
         public int PendingAiCount() =>
@@ -217,7 +217,7 @@ Summary='', Confidence=0, ClassifiedAt=NULL WHERE Id=$i AND Deleted=0", ("$t", t
         public void SetWrong(long id, bool wrong) => Exec("UPDATE Clips SET Wrong=$v WHERE Id=$i", ("$v", wrong ? 1 : 0), ("$i", id));
         public void MarkDeleted(long id) => Exec("UPDATE Clips SET Deleted=1 WHERE Id=$i", ("$i", id));
 
-        private const string ClipCols = "Id,Path,StartUtc,Hz,Mode,LockId,Key,DurationSec,Class,SpeechSec,Transcript,Category,Urgency,Summary,Confidence,Starred,Wrong,Deleted,Status,RmsDb,SpeechRatio,ToneRatio,MeanFlatness,ClassifiedAt,LockoutId,EndReason";
+        private const string ClipCols = "Id,Path,StartUtc,Hz,Mode,LockId,Key,DurationSec,Class,SpeechSec,Transcript,Category,Urgency,Summary,Confidence,Starred,Wrong,Deleted,Status,RmsDb,SpeechRatio,ToneRatio,MeanFlatness,ClassifiedAt,LockoutId,EndReason,BandContext";
 
         private static ClipRow MapClip(SqliteDataReader r) => new(
             r.GetInt64(0), r.GetString(1), DateTime.Parse(r.GetString(2), null, System.Globalization.DateTimeStyles.RoundtripKind),
@@ -229,7 +229,8 @@ Summary='', Confidence=0, ClassifiedAt=NULL WHERE Id=$i AND Deleted=0", ("$t", t
             r.IsDBNull(21) ? (double?)null : r.GetDouble(21),
             r.IsDBNull(22) ? (double?)null : r.GetDouble(22),
             r.IsDBNull(23) ? (DateTime?)null : DateTime.Parse(r.GetString(23), null, System.Globalization.DateTimeStyles.RoundtripKind),
-            r.IsDBNull(24) ? (long?)null : r.GetInt64(24), r.GetString(25));
+            r.IsDBNull(24) ? (long?)null : r.GetInt64(24), r.GetString(25),
+            r.IsDBNull(26) || string.IsNullOrWhiteSpace(r.GetString(26)) ? BandChannelLookup.Format(r.GetDouble(3)) : r.GetString(26));
 
         public List<ClipRow> RecentClips(int n) =>
             Query($"SELECT {ClipCols} FROM Clips WHERE Deleted=0 ORDER BY Id DESC LIMIT $n", MapClip, ("$n", n));
@@ -275,12 +276,12 @@ AND (EndReason NOT LIKE 'screened-%' OR Wrong=1 OR Starred=1 OR Transcript<>'')"
         public bool HasOpenLockout(long key) =>
             Query("SELECT 1 FROM AutoLockouts WHERE Key=$k AND Status IN ('suggested','active') LIMIT 1", r => 1, ("$k", key)).Count > 0;
 
-        public long AddLockout(long key, double hz, string reason, string status, DateTime nowUtc)
+        public long AddLockout(long key, double hz, string reason, string status, DateTime nowUtc, TimeSpan? duration = null)
         {
             lock (_gate)
             {
                 Exec("INSERT INTO AutoLockouts(Key,Hz,Reason,CreatedUtc,ExpiresUtc,Status) VALUES($k,$h,$r,$c,$e,$s)",
-                    ("$k", key), ("$h", hz), ("$r", reason), ("$c", Iso(nowUtc)), ("$e", Iso(nowUtc + LockoutPolicy.Ttl)), ("$s", status));
+                    ("$k", key), ("$h", hz), ("$r", reason), ("$c", Iso(nowUtc)), ("$e", Iso(nowUtc + (duration ?? LockoutPolicy.Ttl))), ("$s", status));
                 using var cmd = _db.CreateCommand();
                 cmd.CommandText = "SELECT last_insert_rowid()";
                 return (long)(cmd.ExecuteScalar() ?? 0L);

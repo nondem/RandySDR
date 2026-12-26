@@ -3,24 +3,40 @@ namespace RandySDR
 {
     public partial class Form1
     {
+        private int? _lastManualGainApplied;
+
+        private void ApplyScanReceivePathChange(Action change)
+        {
+            if (_scanner is { State: not ScanState.Idle } scanner)
+                scanner.ApplyReceivePathChange(change);
+            else
+                change();
+        }
+
         private void chkTunerAGC_CheckedChanged(object sender, EventArgs e)
         {
             InvalidateSquelchCalibration();
-            _sdr?.SetTunerAgc(chkTunerAGC.Checked);
+            if (_sdr != null)
+                ApplyScanReceivePathChange(() =>
+                {
+                    _sdr.SetTunerAgc(chkTunerAGC.Checked);
+                    if (!chkTunerAGC.Checked)
+                    {
+                        _sdr.SetTunerGain(trackTunerGain.Value);
+                        _lastManualGainApplied = trackTunerGain.Value;
+                    }
+                });
             trackTunerGain.Enabled = btnClose.Enabled && !chkTunerAGC.Checked;
             lblTunerGain.Text = chkTunerAGC.Checked
                 ? "Tuner Gain: AUTO"
                 : $"Tuner Gain: {trackTunerGain.Value / 10.0:F1} dB";
 
-            // When switching to manual gain, immediately apply the current slider value.
-            if (_sdr != null && !chkTunerAGC.Checked)
-                _sdr.SetTunerGain(trackTunerGain.Value);
         }
 
         private void chkRtlAGC_CheckedChanged(object sender, EventArgs e)
         {
             InvalidateSquelchCalibration();
-            _sdr?.SetRtlAgc(chkRtlAGC.Checked);
+            if (_sdr != null) ApplyScanReceivePathChange(() => _sdr.SetRtlAgc(chkRtlAGC.Checked));
         }
 
         private void trackTunerGain_Scroll(object sender, EventArgs e)
@@ -32,7 +48,11 @@ namespace RandySDR
 
             if (_sdr != null && !chkTunerAGC.Checked)
             {
-                _sdr.SetTunerGain(snapped);
+                if (_lastManualGainApplied != snapped)
+                {
+                    ApplyScanReceivePathChange(() => _sdr.SetTunerGain(snapped));
+                    _lastManualGainApplied = snapped;
+                }
                 lblTunerGain.Text = $"Tuner Gain: {snapped / 10.0:F1} dB";
             }
         }
@@ -81,6 +101,7 @@ namespace RandySDR
 
         private void LoadGains(int[] gains)
         {
+            _lastManualGainApplied = null;
             if (gains != null && gains.Length > 0)
             {
                 _supportedGains = gains.OrderBy(g => g).ToArray();

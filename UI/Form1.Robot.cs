@@ -5,6 +5,7 @@ namespace RandySDR
     // Scan Robot card: recording / transcription / classification toggles, recent clips and lockout suggestions.
     public partial class Form1
     {
+        private const int RobotBandColumn = 8;
         private RobotController? _robot;
         private CardGroupBox _cardRobot = null!;
         private CheckBox _chkRobotRecord = null!, _chkRobotTranscribe = null!, _chkRobotClassify = null!, _chkRobotEarlySkip = null!;
@@ -65,7 +66,13 @@ namespace RandySDR
                 settings.ShowDialog(this);
             };
 
-            _lstRobotClips = NewRobotList(true, "Mark", 55, "Time", 80, "MHz", 90, "Class", 80, "Sec", 50, "Status", 120, "Category", 100, "Urgency", 70, "Transcript", 240);
+            _lstRobotClips = NewRobotList(true, "Mark", 55, "Time", 80, "MHz", 90, "Class", 80, "Sec", 50, "Status", 120, "Category", 100, "Urgency", 70, "Band / Use", 165, "Transcript", 240);
+            _lstRobotClips.ShowItemToolTips = true;
+            _lstRobotClips.ColumnWidthChanged += (_, e) =>
+            {
+                if (e.ColumnIndex == RobotBandColumn) UpdateRobotBandLabels();
+            };
+            _lstRobotClips.FontChanged += (_, _) => UpdateRobotBandLabels();
             _lstRobotLockouts = NewRobotList(false, "MHz", 80, "Status", 80, "Reason", 400);
             var btnPlay = NewButton("Play");
             var btnStar = NewButton("Star");
@@ -429,6 +436,32 @@ namespace RandySDR
             return lv;
         }
 
+        private static string TruncateRobotBandLabel(string text, Font font, int columnWidth)
+        {
+            int width = Math.Max(0, columnWidth - 12);
+            int Measure(string value) => TextRenderer.MeasureText(value, font, Size.Empty,
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+            if (Measure(text) <= width) return text;
+            const string ellipsis = "…";
+            if (Measure(ellipsis) > width) return "";
+            int low = 0, high = text.Length;
+            while (low < high)
+            {
+                int mid = (low + high + 1) / 2;
+                if (Measure(text.Substring(0, mid) + ellipsis) <= width) low = mid;
+                else high = mid - 1;
+            }
+            return text.Substring(0, low) + ellipsis;
+        }
+
+        private void UpdateRobotBandLabels()
+        {
+            if (_lstRobotClips.Columns.Count <= RobotBandColumn) return;
+            foreach (ListViewItem item in _lstRobotClips.Items)
+                item.SubItems[RobotBandColumn].Text = TruncateRobotBandLabel(
+                    item.ToolTipText, _lstRobotClips.Font, _lstRobotClips.Columns[RobotBandColumn].Width);
+        }
+
         private static bool IsDeletableJunk(ClipRow clip) =>
             !clip.Starred && clip.Transcript.Length == 0 && (clip.Class is "CARRIER" or "TONE" or "NOISE")
             && clip.Status is not ("ai-queued" or "ai-queue-full" or "ai-failed" or "audio-unavailable");
@@ -445,11 +478,13 @@ namespace RandySDR
             if (_robotScanActive && _scanner is { State: ScanState.Locked }
                 && _robot.Recorder.TryRejectScreened(out string? reason))
             {
+                _robot.LogAutomaticSkip(_scanner.LockedHz, "screened-" + reason);
                 _scanner.ResumeAfterAutomaticSkip();
                 _lblScreener.Text = "ScreenerBot filtered: " + reason;
             }
             else if (_robotScanActive && _robot.EarlySkipDue && _scanner is { State: ScanState.Locked })
             {
+                _robot.LogAutomaticSkip(_scanner.LockedHz, _robot.Recorder.SpeechSkipDue ? "no-speech" : "squelch-inactive");
                 _robot.EndRecording("early-skip");
                 _scanner.ResumeAfterAutomaticSkip();
             }
@@ -512,8 +547,9 @@ namespace RandySDR
                         {
                             "", c.StartUtc.ToLocalTime().ToString("HH:mm:ss"), (c.Hz / 1e6).ToString("0.0000"),
                             (c.Starred ? "* " : "") + c.Class, c.DurationSec.ToString("0"), c.Status,
-                            c.Category, c.Urgency.ToString(), c.Transcript
-                        }) { Tag = c.Id };
+                            c.Category, c.Urgency.ToString(), TruncateRobotBandLabel(c.BandContext, _lstRobotClips.Font,
+                                _lstRobotClips.Columns[RobotBandColumn].Width), c.Transcript
+                        }) { Tag = c.Id, ToolTipText = c.BandContext };
                         _lstRobotClips.Items.Add(item);
                         item.Checked = _markedClips.Contains(c.Id);
                         item.Selected = selClips.Contains(c.Id);
@@ -566,8 +602,8 @@ namespace RandySDR
             {
                 if (x is ListViewItem lx && y is ListViewItem ly)
                 {
-                    string text1 = _column > 0 ? lx.SubItems[_column].Text : lx.Text;
-                    string text2 = _column > 0 ? ly.SubItems[_column].Text : ly.Text;
+                    string text1 = _column == RobotBandColumn ? lx.ToolTipText : _column > 0 ? lx.SubItems[_column].Text : lx.Text;
+                    string text2 = _column == RobotBandColumn ? ly.ToolTipText : _column > 0 ? ly.SubItems[_column].Text : ly.Text;
 
                     // Try parsing as double for numeric sorting (frequency, duration)
                     if (double.TryParse(text1, out double val1) && double.TryParse(text2, out double val2))

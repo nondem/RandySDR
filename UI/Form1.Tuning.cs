@@ -4,6 +4,7 @@ namespace RandySDR
     public partial class Form1
     {
         private bool _tuningFromSpectrum;
+        private bool _updatingScanFrequency;
 
         private void TuneManualFrequency(long hz)
         {
@@ -13,17 +14,17 @@ namespace RandySDR
         }
 
         /// <summary>Retune the radio and discard stale I/Q and audio from the previous frequency.</summary>
-        private void RetuneRadio(uint hz)
+        private void RetuneRadio(uint hz, bool flush = true)
         {
             _sdr?.SetFrequency(hz);
             _lastRetuneTick = Environment.TickCount64;
-            _pipeline?.FlushForRetune(clearAudio: true);
+            if (flush) _pipeline?.FlushForRetune(clearAudio: true);
         }
 
         private void numFrequency_ValueChanged(object sender, EventArgs e)
         {
             uint newFreq = (uint)(numFrequency.Value * 1_000_000);
-            RetuneRadio(newFreq);
+            if (!_updatingScanFrequency) RetuneRadio(newFreq);
             if (_frequencyTape != null && _frequencyTape.FrequencyHz != newFreq)
                 _frequencyTape.FrequencyHz = newFreq;
             picSpectrum.SetTunedFrequency(newFreq, _tuningFromSpectrum && !picSpectrum.CenterOnClick);
@@ -145,14 +146,13 @@ namespace RandySDR
                 return;
 
             int mode = GetSamplingMode();
-            bool applied = _sdr?.SetSamplingMode(mode) ?? false;
+            bool applied = false;
+            bool scanning = _scanner is { State: not ScanState.Idle };
+            if (_sdr != null)
+                ApplyScanReceivePathChange(() => applied = _sdr.SetSamplingMode(mode));
 
-            if (_sdr != null && _sdr.IsRunning)
+            if (_sdr != null && (_sdr.IsRunning || _pipeline?.IsRunning == true))
             {
-                // Retune and flush after changing RF path so effect is immediate.
-                uint freqHz = (uint)(numFrequency.Value * 1_000_000m);
-                _sdr.SetFrequency(freqHz);
-
                 lblStatus.Text = mode switch
                 {
                     1 => "Sampling: Direct I",
@@ -172,6 +172,9 @@ namespace RandySDR
                         MessageBoxIcon.Warning);
                     return;
                 }
+
+                if (!scanning)
+                    RetuneRadio((uint)(numFrequency.Value * 1_000_000m));
 
                 if (mode != 0 && numFrequency.Value > 30m)
                 {

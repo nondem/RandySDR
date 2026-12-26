@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace RandySDR
 {
     /// <summary>
@@ -17,6 +19,10 @@ namespace RandySDR
         private volatile byte[]? _lastIqData;
         private int _buffersProcessed;
         private readonly object _retuneGate = new();
+        private int _discardAfterRetune;
+        private bool _retuning;
+        private bool _resetBeforeNextClean;
+        private long _firstCleanFrameTimestamp;
 
         public ReceiverPipeline(int sampleRateHz)
         {
@@ -30,7 +36,8 @@ namespace RandySDR
         public byte[]? LastIqData => _lastIqData;
 
         public float SignalLevel => _demodulator.SignalLevel;
-        public int BuffersProcessed => _buffersProcessed;
+        public int BuffersProcessed => Volatile.Read(ref _buffersProcessed);
+        public long FirstCleanFrameTimestamp => Interlocked.Read(ref _firstCleanFrameTimestamp);
         public int QueueSize => _usbBuffer.CurrentQueueSize;
         public int BuffersDropped => _usbBuffer.TotalBuffersDropped;
         public long AudioBufferOverruns => _audio.BufferOverruns;
@@ -66,13 +73,39 @@ namespace RandySDR
         /// Drop all queued I/Q and buffered audio from before a retune and reset demodulator
         /// transients, so nothing from the old frequency is heard on the new one.
         /// </summary>
-        public void FlushForRetune(bool clearAudio)
+        public void FlushForRetune(bool clearAudio) => FlushForRetune(clearAudio, 0);
+
+        internal void BeginRetune()
         {
             lock (_retuneGate)
             {
+                _retuning = true;
                 _usbBuffer.Flush();
-                _demodulator.RequestReset();
+                _lastIqData = null;
+                Interlocked.Exchange(ref _firstCleanFrameTimestamp, 0);
+                _resetBeforeNextClean = true;
+                _audio.ClearBuffered();
+            }
+        }
+
+        public void FlushForRetune(bool clearAudio, int discardBuffers)
+            => FlushForRetuneCore(clearAudio, discardBuffers, completeRetune: false);
+
+        internal void CompleteRetune(int discardBuffers)
+            => FlushForRetuneCore(clearAudio: true, discardBuffers, completeRetune: true);
+
+        private void FlushForRetuneCore(bool clearAudio, int discardBuffers, bool completeRetune)
+        {
+            if (discardBuffers is < 0 or > 16) throw new ArgumentOutOfRangeException(nameof(discardBuffers));
+            lock (_retuneGate)
+            {
+                _usbBuffer.Flush();
+                _lastIqData = null;
+                Interlocked.Exchange(ref _firstCleanFrameTimestamp, 0);
+                _discardAfterRetune = discardBuffers;
+                _resetBeforeNextClean = true;
                 if (clearAudio) _audio.ClearBuffered();
+                if (completeRetune) _retuning = false;
             }
         }
 
@@ -96,7 +129,7 @@ namespace RandySDR
                 return false;
             }
 
-            _buffersProcessed = 0;
+            Interlocked.Exchange(ref _buffersProcessed, 0);
             _dspRunning = true;
             _dspThread = new Thread(DspLoop)
             {
@@ -128,24 +161,45 @@ namespace RandySDR
                     continue;
                 }
 
-                float[]? audio = _demodulator.Demodulate(iq);
-                lock (_retuneGate)
-                {
-                    if (generation != _usbBuffer.Generation) continue;
-                    _buffersProcessed++;
-                    _lastIqData = iq;
-                    if (audio is { Length: > 0 })
-                        _audio.AddSamples(audio);
+                ProcessIqBlock(iq, generation);
+            }
+        }
 
-                    var tap = _audioTap;
-                    if (tap != null)
+        private void ProcessIqBlock(byte[] iq, int generation)
+        {
+            lock (_retuneGate)
+            {
+                if (_retuning || generation != _usbBuffer.Generation) return;
+                if (_discardAfterRetune > 0)
+                {
+                    _discardAfterRetune--;
+                    return;
+                }
+                if (_resetBeforeNextClean)
+                {
+                    _demodulator.RequestReset();
+                    _resetBeforeNextClean = false;
+                }
+            }
+
+            float[]? audio = _demodulator.Demodulate(iq);
+            lock (_retuneGate)
+            {
+                if (_retuning || generation != _usbBuffer.Generation) return;
+                Interlocked.Increment(ref _buffersProcessed);
+                if (_firstCleanFrameTimestamp == 0)
+                    Interlocked.Exchange(ref _firstCleanFrameTimestamp, Stopwatch.GetTimestamp());
+                _lastIqData = iq;
+                if (audio is { Length: > 0 }) _audio.AddSamples(audio);
+
+                var tap = _audioTap;
+                if (tap != null)
+                {
+                    var clean = _demodulator.LastCleanAudio;
+                    if (clean is { Length: > 0 })
                     {
-                        var clean = _demodulator.LastCleanAudio;
-                        if (clean is { Length: > 0 })
-                        {
-                            try { tap(clean, _demodulator.LastCleanSquelchOpen); }
-                            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Audio tap failed: {ex.Message}"); }
-                        }
+                        try { tap(clean, _demodulator.LastCleanSquelchOpen); }
+                        catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Audio tap failed: {ex.Message}"); }
                     }
                 }
             }

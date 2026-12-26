@@ -11,6 +11,10 @@ namespace RandySDR
         public bool RecordClips { get; set; }
         public bool Transcribe { get; set; }
         public bool Classify { get; set; }
+        public bool AnalyzeClips { get; set; }
+        public double PreRollSeconds { get; set; } = 1;
+        public double ConfirmationSeconds { get; set; } = 0.25;
+        public double HangSeconds { get; set; } = 1;
         public AutoLockoutMode LockoutMode { get; set; } = AutoLockoutMode.SuggestOnly;
         /// <summary>Resume scanning early when a locked channel carries no audio for EarlySkipSeconds (requires an active squelch).</summary>
         public bool EarlySkip { get; set; }

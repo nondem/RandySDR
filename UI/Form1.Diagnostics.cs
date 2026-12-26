@@ -61,6 +61,8 @@ namespace RandySDR
             diagnostics += $"\nRTL AGC: {(chkRtlAGC.Checked ? "ON ⚠️ (try OFF)" : "OFF ✓")}";
             diagnostics += $"\nPPM Correction: {numPpm.Value} ppm";
             diagnostics += $"\nAudio buffer overruns: {_pipeline?.AudioBufferOverruns ?? 0}";
+            if (_scanner?.LastHopToFirstCleanMs is double cleanMs)
+                diagnostics += $"\nLast retune to first clean I/Q: {cleanMs:F1} ms (includes tune and discarded buffers)";
             diagnostics += $"\nVolume: {trackVolume.Value}%";
             float? squelch = CurrentSquelchThreshold();
             diagnostics += squelch is float threshold

@@ -9,6 +9,7 @@ namespace RandySDR
         public const double JunkSecondsLimit = 300;
         public static readonly TimeSpan Window = TimeSpan.FromHours(24);
         public static readonly TimeSpan Ttl = TimeSpan.FromDays(7);
+        public static readonly TimeSpan AutoCooldown = TimeSpan.FromMinutes(2);
 
         /// <summary>Channel key: frequency rounded to the scan step.</summary>
         public static long ChannelKey(double hz, double stepHz)
