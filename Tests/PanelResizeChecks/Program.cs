@@ -636,6 +636,8 @@ internal static class Program
                 var normalButton = Field<Button>(form, "_btnScanToggle");
                 var robotButton = Field<Button>(form, "_btnRobotScan");
                 var preset = Field<CheckedPresetList>(form, "_lstPresets");
+                ((TabControl)form.Controls.Find("scanControls", true).Single()).SelectedIndex = 1;
+                Application.DoEvents();
                 preset.SetCheckedIndices(new[] { 5 });
                 var workspaceStatus = Field<Label>(form, "_workspaceStatusLabel");
 

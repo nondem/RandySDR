@@ -19,7 +19,7 @@ UI timer (50 ms) --> ReceiverPipeline.LastIqData --> SpectrumAnalyzer (FFT) --> 
 | | `ThreadSafeBuffer.cs` | USB read thread + queue. Does nothing but read and enqueue. |
 | | `ReceiverPipeline.cs` | Owns read thread, DSP thread, demodulator, audio player. UI uses only this; failed stream startup stops the audio device. |
 | | `PpmCalibrator.cs` | PPM estimation helper. |
-| `Dsp/` | `DemodulationMode.cs` | Mode enum (Wide FM, Narrow FM, AM, USB, LSB, CW, Raw, Quadrature...). |
+| `Dsp/` | `DemodulationMode.cs` | Mode enum (Wide FM, Narrow FM, AM, USB, LSB, Raw, CW). |
 | | `FmDemodulator.cs` | All demodulation, decimation, squelch, volume, final clamp to [-1, 1]. |
 | | `Filters.cs` | Biquad, FIR/low/high/band-pass, de-emphasis, DC blocker, AGC. |
 | | `SpectrumAnalyzer.cs` | FFT -> dB bins with averaging. |
@@ -43,13 +43,17 @@ UI timer (50 ms) --> ReceiverPipeline.LastIqData --> SpectrumAnalyzer (FFT) --> 
 | | `FrequencyTapeControl.cs` | Double-buffered manual ruler with step buttons, measured tick-label spacing, drag/wheel input and digit selector slot. |
 | | `FrequencyTuneEventArgs.cs` | Spectrum tuning request with exact-bin bypass flag. |
 | | `PanelLayoutEngine.cs` | Legacy panel layout calculations. |
+| | `RadioSectionsLayout.cs` | Measures and lays out compact sections in the Radio card. |
+| | `CheckedPresetList.cs` | Multi-check band-preset control and custom-range switching. |
 | | `ClipDetailsForm.cs` | Read-only transcript/summary viewer for selected clips. |
 | | `RobotSettingsForm.cs` | Settings dialog: Ollama, Whisper, recording, retention, early skip, triage thresholds. |
+| | `ScreenerSettingsForm.cs` | ScreenerBot duration setting and correction feedback. |
 | | `SpectrumDisplay.cs`, `FrequencySelector.cs`, `SignalMeter.cs`, `ScanGraph.cs` | Custom controls. |
 | `Robot/` | `RobotController.cs` | Main automation pipeline orchestrator: scanner events → recorder → analyzer → AI → lockout policy. |
 | | `ClipRecorder.cs` | Audio capture from DSP tap, WAV file writing, disk space management. |
 | | `WavClipWriter.cs` | Low-level WAV writer with segment management and error handling. |
 | | `SpeechSkipDetector.cs` | Experimental speech-based early skip detection (2-second window analysis). |
+| | `ScreenerDetector.cs` | Consecutive-window evidence detector used by ScreenerBot before retaining a clip. |
 | | `ClipAnalyzer.cs`, `ClipAnalyzerOptions.cs` | VAD-based clip classification: Carrier/Tone/Noise/Voice/Uncertain. Configurable thresholds. |
 | | `LockoutPolicy.cs` | Auto-lockout decision logic: 3-consecutive-junk rule, total junk time limit, 24-hour window. |
 | | `RobotStore.cs`, `RobotConfig.cs` | SQLite database access and configuration persistence. |
@@ -83,7 +87,7 @@ UI timer (50 ms) --> ReceiverPipeline.LastIqData --> SpectrumAnalyzer (FFT) --> 
 - With automatic mode enabled, each named preset selects its documented AM, wide-FM, or narrow-FM mode when selected and at scan start; custom ranges use the first channel at start and the locked frequency thereafter. Unknown custom bands keep the current mode. Preset identities are persisted so overlapping bands retain the preset's mode; manual mode remains unchanged when automatic selection is off (except the existing CB and law-enforcement preset shortcuts).
 - The expanded CB preset scans 225 contiguous 10 kHz channels in five labeled 45-channel banks, including Alpha slots. CB channel metadata supplies per-channel AM/LSB/USB modes on selection or lock when automatic mode is enabled, and labels appear in the scan status, graph hover, and detection log/CSV. Legacy saved 40-channel CB settings migrate to this plan. The extended plan does not imply transmit authorization.
 - Law enforcement VHF/UHF search presets use narrow FM, 1.25/6.25 kHz grids respectively, and the scanner's minimum 12.5 kHz detection window. The VHF scan plan excludes 162.400–162.550 MHz weather channels with a 50 kHz guard on each side; custom scans and the NOAA preset remain unaffected. Their selection is saved so the VHF airband overlap remains narrow FM when automatic mode is enabled. These broad ranges are not dedicated channel plans, and digital/trunked systems are not decoded.
-- `UI/Form1.Layout.cs` owns the Scan and Manual presets, with a single horizontal splitter and scrollable docked regions. Manual mode stops the scanner, detaches the robot via the existing stop path, and pauses robot UI refresh; queued clip processing can continue. Scan mode resumes robot UI refresh. The Radio card is shared between modes.
+- `UI/Form1.Layout.cs` owns the Scan and Manual presets, with a single horizontal splitter and scrollable docked regions. Scan opens on the shared Radio card, groups Control with Range and Detection with Behaviour, and places the spectrum below the other tiles; Manual keeps the spectrum above the radio. Manual mode stops the scanner, detaches the robot via the existing stop path, and pauses robot UI refresh; queued clip processing can continue. Scan mode resumes robot UI refresh.
 - `UI/DashboardLayoutStore.cs` atomically saves only per-mode splitter distances to `%AppData%\RandySDR\dashboard-layout.json`. Version 1 freeform layouts are ignored; old panel files are not imported. Reset affects only the current mode. The window is clamped to the screen working area on load. Designer uses `AutoScaleMode.Dpi` at 144 dpi. Dark theme is set in `Program.cs`.
 - Manual tape input synchronizes through `FrequencySelector.Value` and the existing retune handler; equality checks prevent event feedback. Spectrum click requests are handled only in Manual mode, with optional band-raster snapping or exact-bin tuning. Spectrum acquisition center and viewport center are separate: click retunes preserve the viewport unless Center on click is enabled, while ordinary tape/digit tuning recenters. New acquisition centers discard stale peak/waterfall history.
 - Scanner is unverified on live hardware; the spectrum timer remains active during scanning to keep the display updated.
@@ -91,6 +95,8 @@ UI timer (50 ms) --> ReceiverPipeline.LastIqData --> SpectrumAnalyzer (FFT) --> 
 ## Scan robot (Robot/ + UI/Form1.Robot.cs)
 
 Implements `sdr_voice_communication_automation_system_plan.md` (rev 2). Recording, AI and early skips are opt-in; lockout suggestions default to enabled. Manual lockout, Resume and Stop take precedence.
+
+- **ScreenerBot** is an opt-in next-lock screen for robot scans. It uses `ScreenerDetector` on consecutive 2-second windows and can discard consistent static, carrier, or tone evidence before clip indexing. Speech-like or uncertain evidence, dropped recorder blocks, settings changes, or reaching the maximum clip length prevent screening-out. The separate settings dialog configures the minimum open-audio duration. Manual lockout, Resume and Stop take precedence.
 
 - **ClipRecorder**: Queues pre-squelch audio from `ReceiverPipeline.AudioTap(float[], bool squelchOpen)`, writes mono 16-bit 48 kHz WAVs to the configured folder (default `%UserProfile%\RandySDR\Clips`), retains closed-squelch audio and short nonempty clips, and splits at the maximum length. Retune generations prevent an in-flight pre-retune DSP block reaching the new lock. Segment filenames are unique.
 - **WavClipWriter**: Low-level WAV writer that handles file I/O, disk space checks, and segment management. Pauses below configured free-space limit or above 90% disk use with retries and status display.
@@ -155,7 +161,7 @@ Managed wrapper class [`RtlSdrWrapper`](D:/00codeLab/RandySDR/RandySDR/Sdr/RtlSd
 | `BiasTeeEnabled` { get/set } | Bias-T power output on/off. | Use with external active antennas. |
 | `SetSamplingMode(mode)` | Selects I/Q path mode (0=normal/quadrature, 1=I, 2=Q). | After open and before start; affects signal quality. |
 | `GetTunerGains()` | Returns supported gain values in tenths of dB. | Populate UI lists. |
-| `Start(Action<byte[]> cb)`, `Stop()` | Streaming control with callback delivery. | Called after all configuration; data callbacks are 1024-byte I/Q buffers (uint8 interleaved). |
+| `Start(Action<byte[]> cb)`, `Stop()` | Legacy callback streaming wrapper. | Present for compatibility; normal app streaming is owned by `ReceiverPipeline` and `ThreadSafeBuffer`. |
 | `IsRunning`, `IsTestMode` | State flags. | Check before operations or to show test warnings. |
 
 **Patterns:**
@@ -214,35 +220,23 @@ Run the WinForms interaction checks with `dotnet run --project Tests\PanelResize
 
 - Analyzer WFO1000 is an error: public properties on custom controls need `[DesignerSerializationVisibility(Hidden)]`.
 - Source files use CRLF line endings.
-- Several controls are created in the Designer but not added to a form (hidden): `numSampleRate`, `numPpm`, `numTunerBandwidth`, `btnPpm*`, `btnScan`, `btnDiagnostics`, `lblFreqDisplay`, `chkSwapIQ`, `chkInvertDemod`. Handlers still compile and are referenced.
-- `RtlSdrWrapper.IsRunning` is always false; use `btnStop.Enabled` / `btnClose.Enabled`.
-- Layout was never visually verified by screenshot.
-- Legacy callback path in `RtlSdrWrapper.Start`/`OnDataReceived` and `NativeRtlSdr.Start/ReadLoop` is unused; can be deleted.
-- Audio path clamps then applies `tanh` (redundant).
-- **ClipAnalyzer weaknesses**: 
-  - Memory inefficiency: loads entire audio file into List<float> before converting to array (~30% slower, double allocation)
-  - Assumes 48kHz sample rate: frequency bands calibrated for exactly 48kHz, will misclassify non-48kHz audio
-  - No error handling: File I/O has no try-catch; corrupted WAV files crash analysis thread
-  - Edge case: clips <63ms (<3 frames) classified as Carrier or Noise based on RMS only
-  - Magic numbers: thresholds like `0.55`, `0.45`, `0.35` lack documentation for tuning rationale
-- **WhisperTranscriber**: Hallucination filter may over-filter legitimate speech containing phrases like "subscribe" or "thanks for watching".
-- **OllamaClient**: No timeout on initial connection; `HttpClient` created per instance without pooling. JSON parsing failures return null silently.
+- Several controls are created in the Designer and moved or reused by `BuildMainLayout`/`BuildRadioCards`. Keep Designer handler names synchronized with the partial-class handlers.
+- Normal SDR streaming is not driven by `RtlSdrWrapper.Start(Action<byte[]>...)`. The running app uses `ReceiverPipeline` plus `ThreadSafeBuffer`.
+- `RtlSdrWrapper.IsRunning` reflects only the legacy callback path; UI pipeline state should come from `ReceiverPipeline.IsRunning` and the UI control state.
+- `OllamaClient` uses a per-request linked timeout (default configurable) and has a 5-second model-list timeout. Retries and persisted AI backoff are managed by `RobotController`.
+- `ClipAnalyzer` analyzes recorded WAV input at its actual WAV sample rate, but fixed 1024-frame DSP assumes the recorder produces 48 kHz mono audio.
+- Very short clips (<3 frames) and corrupted WAV files need care: short clips are classified without spectral analysis, and file/I/O failures are reported through the robot worker rather than the UI thread.
+- ScreenerBot is a heuristic. It may discard speech-like or uncertain, weak, delayed, or digital transmissions; the settings and status UI expose the opt-in behavior.
+- `WhisperTranscriber` hallucination filtering may over-filter legitimate speech containing common phrases.
+- The layout store accepts version 2 only; version 1 is intentionally normalized to defaults instead of importing freeform panel positions.
 - **RobotController**: Analysis queue max 500 clips; overflow increments `LostAnalysisClips` and is shown on the robot card. A crash before analysis indexes a clip can still leave an unindexed WAV.
 
 ## Known ideas & backlog
 
-- Click-to-tune on the spectrum display.
-- Settings persistence beyond scan settings (dashboard layout saved, but app-wide settings not yet persisted).
-- DSP unit-test project for demodulators/squelch logic.
-- Fix mojibake in some Debug strings in `RtlSdrWrapper.cs`.
-- **ClipAnalyzer improvements**: 
-  - Add sample rate validation/resampling support
-  - Add try-catch around file I/O with graceful error reporting
-  - Document threshold rationale and tuning methodology
-  - Combine energy calculation with FFT windowing loop for ~30% speedup
-  - Better handling of clips <63ms (distinguish silence from carrier)
-- **Robot reliability**: 
-  - Implement HttpClient pooling for Ollama requests
+- Continue validating scan, robot, and ScreenerBot heuristics on live hardware.
+- Improve clip-analysis error reporting and test corrupted/variable-sample-rate WAV inputs.
+- Add broader DSP unit coverage for demodulation, squelch, and filter behavior.
+- Add integration tests that exercise the Ollama and Whisper worker boundaries without network/model downloads.
 - **SpeechSkipDetector**: Validate against real RF audio; compare performance vs squelch-based early skip.
 
 ## Styling & appearance

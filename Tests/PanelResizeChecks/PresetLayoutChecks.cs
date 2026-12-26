@@ -25,11 +25,21 @@ internal static class PresetLayoutChecks
                 CheckUpperViewport(form);
                 Check(scan.Visible && !manual.Visible && !tape.Visible, "Scan should be the initial preset.");
                 Check(form.Controls.Find("scanResults", true).Single().Visible, "Scan results should be visible.");
+                var scanTabs = (TabControl)form.Controls.Find("scanControls", true).Single();
+                Check(scanTabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(
+                    new[] { "Radio", "Control & Range", "Detection & Behaviour", "Lockouts" }) &&
+                    scanTabs.SelectedIndex == 0, "Scan must open on the first, Radio tab.");
+                Check(scanTabs.TabPages[1].Controls[0].Controls.OfType<CardGroupBox>().Select(card => card.Name)
+                    .SequenceEqual(new[] { "scan-scan-control", "scan-scan-range" }) &&
+                    scanTabs.TabPages[2].Controls[0].Controls.OfType<CardGroupBox>().Select(card => card.Name)
+                    .SequenceEqual(new[] { "scan-detection", "scan-behaviour" }),
+                    "Combined tabs must retain both corresponding cards.");
                 Check(!ContainsType(form, "DashboardResizeHandle") && !ContainsType(form, "CardResizeGrip"),
                     "Presets must not install card resize handles.");
 
-                splitter.SplitterDistance = 300 * form.DeviceDpi / 96;
-                scanDistance = splitter.SplitterDistance;
+                splitter.SplitterDistance = splitter.Height - splitter.SplitterWidth - 300 * form.DeviceDpi / 96;
+                scanDistance = SpectrumHeight(form);
+                scanTabs.SelectedIndex = 1;
                 Switch(form, OperatingMode.Manual);
                 CheckUpperViewport(form);
                 Check(manual.Visible && !scan.Visible && tape.Visible, "Manual must hide scan and show the tape.");
@@ -41,8 +51,9 @@ internal static class PresetLayoutChecks
                 splitter.SplitterDistance = 320 * form.DeviceDpi / 96;
                 manualDistance = splitter.SplitterDistance;
                 Switch(form, OperatingMode.Scan);
-                Check(Math.Abs(splitter.SplitterDistance - scanDistance) <= 2,
-                    $"Scan distance must be restored independently ({splitter.SplitterDistance} vs {scanDistance}).");
+                Check(scanTabs.SelectedIndex == 0, "Returning to Scan must select Radio.");
+                Check(Math.Abs(SpectrumHeight(form) - scanDistance) <= 2,
+                    $"Scan spectrum height must be restored independently ({SpectrumHeight(form)} vs {scanDistance}).");
                 Switch(form, OperatingMode.Manual);
                 Check(Math.Abs(splitter.SplitterDistance - manualDistance) <= 2,
                     $"Manual distance must be restored independently ({splitter.SplitterDistance} vs {manualDistance}).");
@@ -63,12 +74,22 @@ internal static class PresetLayoutChecks
                     Switch(form, OperatingMode.Scan);
                     CheckUpperViewport(form);
                     var tabs = (TabControl)form.Controls.Find("scanControls", true).Single();
-                    for (int i = 0; i < tabs.TabCount - 1; i++)
+                    for (int i = 0; i < tabs.TabCount; i++)
                     {
                         tabs.SelectedIndex = i;
                         Application.DoEvents();
-                        var card = tabs.SelectedTab!.Controls[0].Controls.OfType<CardGroupBox>().Single();
-                        CheckChildrenFit(card.Controls[0]);
+                        var viewport = (Panel)tabs.SelectedTab!.Controls[0];
+                        var cards = viewport.Controls.OfType<CardGroupBox>().ToArray();
+                        foreach (var card in cards)
+                            CheckChildrenFit(card.Controls[0]);
+                        if (cards.Length == 2)
+                        {
+                            Check(cards[0].Bottom <= cards[1].Top, "Combined cards must not overlap.");
+                            viewport.ScrollControlIntoView(cards[1]);
+                            Application.DoEvents();
+                            Check(cards[1].Top < viewport.ClientSize.Height && cards[1].Bottom > 0,
+                                "The second combined card must be reachable by scrolling.");
+                        }
                     }
                     var robotCard = Field<CardGroupBox>(form, "_cardRobot");
                     CheckChildrenFit(robotCard.Controls[0]);
@@ -84,7 +105,7 @@ internal static class PresetLayoutChecks
                 }
                 Call(form, "ResetModeLayout");
                 Switch(form, OperatingMode.Scan);
-                Check(Math.Abs(splitter.SplitterDistance - scanDistance) <= 2, "Resetting Manual must not reset Scan.");
+                Check(Math.Abs(SpectrumHeight(form) - scanDistance) <= 2, "Resetting Manual must not reset Scan.");
 
                 var robot = Field<RobotController>(form, "_robot");
                 var pipeline = new ReceiverPipeline(2_400_000);
@@ -123,7 +144,7 @@ internal static class PresetLayoutChecks
             }
             using (var form = CreateForm(directory))
             {
-                Check(Math.Abs(Field<SplitContainer>(form, "_workspace").SplitterDistance - scanDistance) <= 2,
+                Check(Math.Abs(SpectrumHeight(form) - scanDistance) <= 2,
                     "Scan splitter must persist across restarts.");
                 Switch(form, OperatingMode.Manual);
                 Check(Math.Abs(Field<SplitContainer>(form, "_workspace").SplitterDistance - manualDistance) <= 2,
@@ -136,7 +157,7 @@ internal static class PresetLayoutChecks
                 Check(Field<SplitContainer>(form, "_workspace").SplitterDistance != manualDistance,
                     "Manual reset must persist across restarts.");
                 Switch(form, OperatingMode.Scan);
-                Check(Math.Abs(Field<SplitContainer>(form, "_workspace").SplitterDistance - scanDistance) <= 2,
+                Check(Math.Abs(SpectrumHeight(form) - scanDistance) <= 2,
                     "Resetting Manual must preserve the saved Scan distance.");
             }
             foreach (int distance in new[] { -100, 1, 20000 })
@@ -148,11 +169,11 @@ internal static class PresetLayoutChecks
                 {
                     Switch(form, mode);
                     CheckUpperViewport(form);
-                    int restored = Field<SplitContainer>(form, "_workspace").SplitterDistance * 96 / form.DeviceDpi;
+                    int restored = SpectrumHeight(form) * 96 / form.DeviceDpi;
                     Check(restored >= 260 && restored <= 400, "Saved spectrum heights must be clamped.");
                     Call(form, "ResetModeLayout");
                     CheckUpperViewport(form);
-                    int reset = Field<SplitContainer>(form, "_workspace").SplitterDistance * 96 / form.DeviceDpi;
+                    int reset = SpectrumHeight(form) * 96 / form.DeviceDpi;
                     Check(Math.Abs(reset - 280) <= 1, "Reset must restore a compact, paintable spectrum strip.");
                 }
             }
@@ -176,19 +197,32 @@ internal static class PresetLayoutChecks
 
     private static bool ContainsType(Control root, string name) =>
         root.GetType().Name == name || root.Controls.Cast<Control>().Any(c => ContainsType(c, name));
+    private static int SpectrumHeight(Form1 form)
+    {
+        var splitter = Field<SplitContainer>(form, "_workspace");
+        return Field<OperatingMode>(form, "_operatingMode") == OperatingMode.Scan
+            ? splitter.Height - splitter.SplitterWidth - splitter.SplitterDistance
+            : splitter.SplitterDistance;
+    }
+
     private static void CheckUpperViewport(Form1 form)
     {
         var splitter = Field<SplitContainer>(form, "_workspace");
         var card = Field<CardGroupBox>(form, "groupBox6");
         var plot = Field<SpectrumDisplay>(form, "picSpectrum");
+        var scan = Field<OperatingMode>(form, "_operatingMode") == OperatingMode.Scan;
+        var spectrumPanel = scan ? splitter.Panel2 : splitter.Panel1;
+        var otherPanel = scan ? splitter.Panel1 : splitter.Panel2;
         Check(card.Visible && card.Enabled && card.Parent!.ClientRectangle.Contains(card.Bounds),
-            $"Spectrum card must be inside its upper viewport: {card.Bounds} in {card.Parent!.ClientRectangle}.");
+            $"Spectrum card must be inside its viewport: {card.Bounds} in {card.Parent!.ClientRectangle}.");
         Check(plot.Visible && plot.Enabled && plot.Height >= 100 && plot.Width >= 100,
             $"Spectrum plot must be visible and paintable: {plot.Bounds}.");
-        Check(card.Dock == DockStyle.Fill && card.Parent == splitter.Panel1 &&
-            card.Location == Point.Empty, "Spectrum must fill Panel1 directly, without a scroll canvas offset.");
-        Check(splitter.Panel1.RectangleToScreen(splitter.Panel1.ClientRectangle)
-            .Contains(plot.RectangleToScreen(plot.ClientRectangle)), "The spectrum must not be below an upper scrollbar.");
+        Check(card.Dock == DockStyle.Fill && card.Parent == spectrumPanel &&
+            card.Location == Point.Empty, "Spectrum must fill its panel directly, without a scroll canvas offset.");
+        Check(spectrumPanel.RectangleToScreen(spectrumPanel.ClientRectangle)
+            .Contains(plot.RectangleToScreen(plot.ClientRectangle)), "The spectrum must not be below a scrollbar.");
+        Check(scan ? otherPanel.Bottom <= spectrumPanel.Top : spectrumPanel.Bottom <= otherPanel.Top,
+            "Scan must put the spectrum below the other tiles; Manual must keep it above.");
         var host = Field<Panel>(form, "_workspaceScroll");
         var toolbar = form.Controls.Cast<Control>().Single(c => c.Dock == DockStyle.Top);
         var status = Field<Label>(form, "lblStatus");

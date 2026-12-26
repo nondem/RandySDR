@@ -11,6 +11,7 @@ namespace RandySDR
         private Panel _scanRegion = null!, _manualRegion = null!;
         private Panel _radioViewport = null!;
         private TabPage _scanRadioPage = null!;
+        private TabControl _scanControls = null!;
         private TableLayoutPanel _manualGrid = null!;
         private RadioButton _scanModeButton = null!, _manualModeButton = null!;
         private FrequencyTapeControl _frequencyTape = null!;
@@ -43,7 +44,10 @@ namespace RandySDR
             _workspace.SplitterMoved += (_, _) =>
             {
                 if (!_layoutReady || _changingMode) return;
-                SetModeDistance(_workspace.SplitterDistance * 96 / DeviceDpi);
+                int spectrumHeight = _operatingMode == OperatingMode.Scan
+                    ? _workspace.Height - _workspace.SplitterWidth - _workspace.SplitterDistance
+                    : _workspace.SplitterDistance;
+                SetModeDistance(spectrumHeight * 96 / DeviceDpi);
                 _changingMode = true;
                 try { ApplyModeDistance(); }
                 finally { _changingMode = false; }
@@ -250,14 +254,12 @@ namespace RandySDR
 
             groupBox6.Dock = DockStyle.Fill;
             _workspace.Panel1.Controls.Add(groupBox6);
-            var left = new TabControl { Dock = DockStyle.Fill, Name = "scanControls" };
-            AddCardTab(left, "Control", _cardControl, 560, 230);
-            AddCardTab(left, "Range", _cardRange, 600, 450);
-            AddCardTab(left, "Detection", _cardDetect, 600, 270);
-            AddCardTab(left, "Behaviour", _cardBehave, 600, 220);
-            AddCardTab(left, "Lockouts", _cardLock, 600, 250);
+            _scanControls = new TabControl { Dock = DockStyle.Fill, Name = "scanControls" };
             _scanRadioPage = new TabPage("Radio") { BackColor = CardGroupBox.CardColor };
-            left.TabPages.Add(_scanRadioPage);
+            _scanControls.TabPages.Add(_scanRadioPage);
+            AddCardsTab(_scanControls, "Control & Range", 600, (_cardControl, 230), (_cardRange, 450));
+            AddCardsTab(_scanControls, "Detection & Behaviour", 600, (_cardDetect, 270), (_cardBehave, 220));
+            AddCardTab(_scanControls, "Lockouts", _cardLock, 600, 250);
             var results = new TabControl { Dock = DockStyle.Fill, Name = "scanResults" };
             AddCardTab(results, "Hits / Log", _cardLog, 600, 260);
             AddCardTab(results, "Activity", _cardGraph, 600, 320);
@@ -266,8 +268,8 @@ namespace RandySDR
             scanGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
             scanGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
             scanGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            scanGrid.Controls.Add(left, 0, 0);
-            scanGrid.SetRowSpan(left, 2);
+            scanGrid.Controls.Add(_scanControls, 0, 0);
+            scanGrid.SetRowSpan(_scanControls, 2);
             scanGrid.Controls.Add(results, 1, 0);
             scanGrid.Controls.Add(ScrollableCard(_cardRobot, 600, 480), 1, 1);
             _scanRegion = new Panel { Dock = DockStyle.Fill, Name = "scanRegion" };
@@ -313,6 +315,32 @@ namespace RandySDR
             tabs.TabPages.Add(page);
         }
 
+        private static void AddCardsTab(TabControl tabs, string title, int minimumWidth,
+            params (CardGroupBox Card, int MinimumHeight)[] cards)
+        {
+            var page = new TabPage(title) { BackColor = CardGroupBox.CardColor };
+            var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+            foreach (var (card, _) in cards) viewport.Controls.Add(card);
+            void ResizeCards()
+            {
+                int width = Math.Max(minimumWidth, viewport.ClientSize.Width - SystemInformation.VerticalScrollBarWidth);
+                int top = 0;
+                foreach (var (card, minimumHeight) in cards)
+                {
+                    int height = minimumHeight;
+                    if (card.Controls.Count == 1 && card.Controls[0].AutoSize)
+                        height = Math.Max(height, card.Controls[0].GetPreferredSize(new Size(width - card.Padding.Horizontal, 0)).Height
+                            + card.HeaderHeight + card.Padding.Vertical);
+                    card.SetBounds(0, top, width, height);
+                    top += height;
+                }
+            }
+            viewport.ClientSizeChanged += (_, _) => ResizeCards();
+            ResizeCards();
+            page.Controls.Add(viewport);
+            tabs.TabPages.Add(page);
+        }
+
         private static Panel ScrollableCard(CardGroupBox card, int minimumWidth, int minimumHeight)
         {
             var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
@@ -346,8 +374,23 @@ namespace RandySDR
                 _operatingMode = mode;
                 _scanModeButton.Checked = mode == OperatingMode.Scan;
                 _manualModeButton.Checked = mode == OperatingMode.Manual;
-                if (mode == OperatingMode.Scan) _scanRadioPage.Controls.Add(_radioViewport);
-                else _manualGrid.Controls.Add(_radioViewport, 0, 1);
+                _workspace.Panel1MinSize = 200;
+                _workspace.Panel2MinSize = 200;
+                if (mode == OperatingMode.Scan)
+                {
+                    _scanRadioPage.Controls.Add(_radioViewport);
+                    _scanControls.SelectedTab = _scanRadioPage;
+                    _workspace.Panel1.Controls.Add(_scanRegion);
+                    _workspace.Panel2.Controls.Add(groupBox6);
+                    _workspace.Panel1MinSize = 300;
+                }
+                else
+                {
+                    _manualGrid.Controls.Add(_radioViewport, 0, 1);
+                    _workspace.Panel1.Controls.Add(groupBox6);
+                    _workspace.Panel2.Controls.Add(_manualRegion);
+                    _workspace.Panel2MinSize = 300;
+                }
                 _scanRegion.Visible = mode == OperatingMode.Scan;
                 _manualRegion.Visible = mode == OperatingMode.Manual;
                 _autoStep.Visible = _centerOnClick.Visible = mode == OperatingMode.Manual;
@@ -375,11 +418,16 @@ namespace RandySDR
             int saved = _operatingMode == OperatingMode.Scan ? _presetLayout.ScanSplitterDistance : _presetLayout.ManualSplitterDistance;
             int desired = (saved > 0 ? DashboardLayoutStore.ClampDistance(saved) : DashboardLayoutStore.DefaultDistance)
                 * DeviceDpi / 96;
+            int spectrumMinimum = _operatingMode == OperatingMode.Scan ? _workspace.Panel2MinSize : _workspace.Panel1MinSize;
+            int otherMinimum = _operatingMode == OperatingMode.Scan ? _workspace.Panel1MinSize : _workspace.Panel2MinSize;
             int maximum = Math.Min(DashboardLayoutStore.MaximumDistance * DeviceDpi / 96,
-                _workspace.Height - _workspace.SplitterWidth - _workspace.Panel2MinSize);
-            int minimum = Math.Min(maximum, Math.Max(_workspace.Panel1MinSize,
+                _workspace.Height - _workspace.SplitterWidth - otherMinimum);
+            int minimum = Math.Min(maximum, Math.Max(spectrumMinimum,
                 DashboardLayoutStore.MinimumDistance * DeviceDpi / 96));
-            _workspace.SplitterDistance = Math.Clamp(desired, minimum, maximum);
+            int spectrumHeight = Math.Clamp(desired, minimum, maximum);
+            _workspace.SplitterDistance = _operatingMode == OperatingMode.Scan
+                ? _workspace.Height - _workspace.SplitterWidth - spectrumHeight
+                : spectrumHeight;
         }
 
         private void SetModeDistance(int value)
