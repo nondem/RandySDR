@@ -49,6 +49,10 @@ namespace RandySDR
         public int WhisperThreads { get; set; }
         /// <summary>Optional vocabulary hint passed to Whisper (call signs, place names, 10-codes).</summary>
         public string WhisperPrompt { get; set; } = "";
+        public string[] WhisperShortClipFillerPhrases { get; set; } =
+            new[] { "thank you", "thanks for watching", "thank you for watching", "subscribe",
+                "please like", "subtitles by", "amara org", "www" };
+        public double WhisperFillerMaxSeconds { get; set; } = 4;
 
         public static string DataDirectory => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RandySDR");

@@ -266,16 +266,18 @@ namespace RandySDR
 
             Point screenPoint = Cursor.Position;
             Control? hovered = Control.FromChildHandle(WindowFromPoint(screenPoint));
-            if (hovered == null || (hovered != this && !Contains(hovered)))
-            {
-                _wheelDigit = -1;
-                _wheelRemainder = 0;
-                return false;
-            }
+            Point? point = hovered != null && (hovered == this || Contains(hovered))
+                ? PointToClient(screenPoint) : null;
+            return ApplyWheel(point, (short)(((long)m.WParam >> 16) & 0xffff));
+        }
 
-            Point point = PointToClient(screenPoint);
-            int index = Array.FindIndex(digitBoxes, box => point.X >= box.Left && point.X < box.Right
-                && point.Y >= upButtons[0].Top && point.Y < downButtons[0].Bottom);
+        internal bool ApplyWheel(Point? point, int delta)
+        {
+            if (!Enabled) return false;
+            int index = point is Point location
+                ? Array.FindIndex(digitBoxes, box => location.X >= box.Left && location.X < box.Right
+                    && location.Y >= upButtons[0].Top && location.Y < downButtons[0].Bottom)
+                : -1;
             if (index < 0)
             {
                 _wheelDigit = -1;
@@ -288,7 +290,7 @@ namespace RandySDR
                 _wheelDigit = index;
                 _wheelRemainder = 0;
             }
-            _wheelRemainder += (short)(((long)m.WParam >> 16) & 0xffff);
+            _wheelRemainder += delta;
             while (_wheelRemainder >= WheelDelta)
             {
                 IncrementDigit(index);

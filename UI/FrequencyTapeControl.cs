@@ -335,7 +335,7 @@ namespace RandySDR
             * (modifiers.HasFlag(Keys.Control) ? 10m : 1m)
             / (modifiers.HasFlag(Keys.Shift) ? 10m : 1m);
 
-        private void ApplyWheel(int delta, Keys modifiers)
+        internal void ApplyWheel(int delta, Keys modifiers)
         {
             if (!Enabled) return;
             _wheelRemainder += delta;

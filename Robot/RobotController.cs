@@ -11,7 +11,7 @@ namespace RandySDR
         private sealed record AnalysisItem(ClipResult? Clip, double Hz = 0, string? SkipReason = null);
 
         private readonly Func<double> _stepHz;
-        private readonly Func<string, CancellationToken, Task<string>> _transcribe;
+        private readonly Func<ClipRow, CancellationToken, Task<string>> _transcribe;
         private readonly ClipRecorder _recorder;
         private readonly BlockingCollection<AnalysisItem> _analysisQueue = new(new ConcurrentQueue<AnalysisItem>(), 500);
         private readonly AutoResetEvent _aiReady = new(false);
@@ -53,7 +53,9 @@ namespace RandySDR
             Store = store;
             _stepHz = stepHz;
             Whisper = new WhisperTranscriber(() => Config);
-            _transcribe = transcribe ?? Whisper.TranscribeAsync;
+            _transcribe = transcribe != null
+                ? (clip, ct) => transcribe(clip.Path, ct)
+                : (clip, ct) => Whisper.TranscribeAsync(clip.Path, clip.SquelchTailStartSec, ct);
             Ollama = new OllamaClient(() => Config);
             _recorder = new ClipRecorder(() => Config.ClipFolder, () => Config.MaxClipSeconds, () => Config.MinFreeGb,
                 () => Config.SpeechEarlySkip, () => Config.SpeechEarlySkipSeconds,
@@ -246,7 +248,7 @@ namespace RandySDR
                 || c.Class is "CARRIER" or "NOISE" or "TONE" or "SHORT";
             Store.SetWrong(clipId, true);
             Store.SetClass(clipId, wasJunk ? "VOICE" : "NOISE");
-            if (wasJunk && c.Status == "non-voice") Store.SetStatus(clipId, "needs-review");
+            if (wasJunk && c.Status is "non-voice" or "transcript-junk") Store.SetStatus(clipId, "needs-review");
             Store.Log("user-correction", c.Key, $"clip {clipId}: {c.Class} -> {(wasJunk ? "VOICE" : "NOISE")}");
             if (c.EndReason.StartsWith("screened-", StringComparison.Ordinal))
                 Store.Log("screener-correction", c.Key, $"clip {clipId}: {c.EndReason} marked wrong");
@@ -438,9 +440,32 @@ namespace RandySDR
             var fileName = Path.GetFileName(job.Path);
             Logger.LogInfo("WhisperTranscriber", $"Starting transcription", $"{fileName} ({job.Hz / 1e6:F3} MHz)");
             
-            string text = await _transcribe(job.Path, ct);
+            string text = await _transcribe(clipInfo, ct);
             AiStatus = Whisper.Status;
-            if (Store.GetClip(job.ClipId) is not { Deleted: false }) return;
+            if (Store.GetClip(job.ClipId) is not { Deleted: false } current) return;
+            if (text.Length == 0 && current.Transcript.Length > 0)
+            {
+                Store.SetStatus(job.ClipId, "transcribed");
+                Logger.LogInfo("WhisperTranscriber", "Kept existing transcript", $"Clip ID: {job.ClipId}; new output was empty");
+                return;
+            }
+            if (text.Length > 0 && (TranscriptJunkClassifier.IsJunk(text, clipInfo.DurationSec, Config)
+                || WhisperTranscriber.IsRepetitiveLoop(text)))
+            {
+                if (Store.SetRejectedTranscript(job.ClipId, text))
+                {
+                    Logger.LogInfo("WhisperTranscriber", "Transcript flagged as junk", $"Clip ID: {job.ClipId}: {text}");
+                    return;
+                }
+                current = Store.GetClip(job.ClipId);
+                if (current is null || current.Deleted) return;
+                if (current.Transcript.Length > 0)
+                {
+                    Store.SetStatus(job.ClipId, "transcribed");
+                    Logger.LogInfo("WhisperTranscriber", "Kept existing transcript", $"Clip ID: {job.ClipId}; new output was flagged as junk");
+                    return;
+                }
+            }
             Store.SetTranscript(job.ClipId, text);
 
             if (text.Length == 0)

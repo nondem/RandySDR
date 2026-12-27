@@ -1,6 +1,8 @@
 // WhisperTranscriber - Whisper.net (CUDA when available) speech-to-text with a hallucination filter. Loads the model lazily; downloads it on first use.
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
+using System.IO.Compression;
+using System.Text;
 using Whisper.net;
 using Whisper.net.Ggml;
 
@@ -72,32 +74,95 @@ namespace RandySDR
         }
 
         /// <summary>Transcribes a WAV clip. Returns an empty string when only hallucinations / silence were produced.</summary>
-        public async Task<string> TranscribeAsync(string wavPath, CancellationToken ct)
+        public Task<string> TranscribeAsync(string wavPath, CancellationToken ct) =>
+            TranscribeAsync(wavPath, null, ct);
+
+        public async Task<string> TranscribeAsync(string wavPath, double? squelchTailStartSec, CancellationToken ct)
         {
             await _loadGate.WaitAsync(ct);
             try
             {
+                ct.ThrowIfCancellationRequested();
+                double noSpeechThreshold = _config().WhisperNoSpeechThreshold;
+                if (!double.IsFinite(noSpeechThreshold) || noSpeechThreshold is < 0 or > 1)
+                    throw new ArgumentOutOfRangeException(nameof(noSpeechThreshold));
+                float[] pcm = PrepareAudio(Load16kMono(wavPath), 16000, squelchTailStartSec);
+                if (pcm.Length == 0)
+                {
+                    Status = "No speech-like audio";
+                    return "";
+                }
                 var factory = await EnsureFactoryAsync(ct);
-                float[] pcm = Load16kMono(wavPath);
-                if (pcm.Length == 0) return "";
                 if (pcm.Length < 16000) Array.Resize(ref pcm, 16000);
                 using var processor = BuildProcessor(factory);
                 var lines = new List<string>();
                 Status = "Transcribing...";
                 await foreach (var seg in processor.ProcessAsync(pcm, ct))
                 {
-                    if (seg.NoSpeechProbability > 0.7f) continue;
                     string t = seg.Text.Trim();
-                    if (t.Length == 0 || IsHallucination(t)) continue;
+                    if (!AcceptSegment(t, seg.NoSpeechProbability, noSpeechThreshold)) continue;
                     if (lines.Count > 0 && string.Equals(lines[^1], t, StringComparison.OrdinalIgnoreCase)) continue;
                     lines.Add(t);
                 }
                 Status = "Whisper ready";
-                string text = string.Join(" ", lines);
-                return IsRepetitiveLoop(text) ? "" : text;
+                return string.Join(" ", lines);
             }
             catch { Status = "Whisper unavailable"; throw; }
             finally { _loadGate.Release(); }
+        }
+
+        public static float[] PrepareAudio(float[] samples, int sampleRate, double? squelchTailStartSec = null)
+        {
+            if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
+            if (samples.Any(sample => !float.IsFinite(sample)))
+                throw new InvalidDataException("Audio contains a non-finite sample.");
+            int end = samples.Length;
+            if (squelchTailStartSec is double tail && double.IsFinite(tail) && tail >= 0
+                && tail < samples.Length / (double)sampleRate)
+            {
+                int start = (int)(tail * sampleRate);
+                if (end - start >= sampleRate * 2 &&
+                    SignalScreen.Classify(samples[start..end], sampleRate) is ClipClass.Carrier or ClipClass.Noise or ClipClass.Tone)
+                    end = Math.Min(end, start + sampleRate / 4);
+            }
+
+            int frame = Math.Max(1, sampleRate / 50);
+            int first = -1, last = -1;
+            for (int start = 0; start < end; start += frame)
+            {
+                int count = Math.Min(frame, end - start);
+                double energy = 0;
+                for (int i = start; i < start + count; i++) energy += (double)samples[i] * samples[i];
+                if (energy / count <= 0.00000025) continue;
+                if (first < 0) first = start;
+                last = start + count;
+            }
+            if (first < 0) return Array.Empty<float>();
+            int padding = sampleRate / 5;
+            first = Math.Max(0, first - padding);
+            end = Math.Min(end, last + padding);
+            float[] trimmed = samples[first..end];
+            int window = sampleRate * 2;
+            for (int start = 0; start < trimmed.Length; start += window)
+            {
+                int count = Math.Min(window, trimmed.Length - start);
+                if (count < sampleRate / 4 ||
+                    SignalScreen.Classify(trimmed[start..(start + count)], sampleRate) is ClipClass.Voice or ClipClass.Uncertain)
+                    return trimmed;
+            }
+            return Array.Empty<float>();
+        }
+
+        public static bool AcceptSegment(string text, double noSpeechProbability, double noSpeechThreshold)
+        {
+            if (string.IsNullOrWhiteSpace(text) || !double.IsFinite(noSpeechProbability) ||
+                noSpeechProbability > noSpeechThreshold) return false;
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            if (bytes.Length < 80) return true;
+            using var compressed = new MemoryStream();
+            using (var gzip = new GZipStream(compressed, CompressionLevel.Optimal, true))
+                gzip.Write(bytes);
+            return bytes.Length / (double)compressed.Length <= 2.4;
         }
 
         public static bool IsHallucination(string t)

@@ -6,6 +6,12 @@ namespace RandySDR
 
     internal static class PanelLayoutEngine
     {
+        internal static int ClampSplitterDistance(int desired, int length, int splitterWidth, int firstMinimum, int secondMinimum)
+        {
+            int maximum = Math.Max(0, length - splitterWidth - secondMinimum);
+            return Math.Clamp(desired, Math.Min(firstMinimum, maximum), maximum);
+        }
+
         internal static List<PanelLayoutPlacement<T>> Calculate<T>(
             IReadOnlyList<PanelLayoutItem<T>> items, int available, int columns, int wideWidth) where T : class
         {

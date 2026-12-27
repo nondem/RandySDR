@@ -9,10 +9,14 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        ApplicationConfiguration.Initialize();
+#pragma warning disable WFO5001
+        Application.SetColorMode(SystemColorMode.Dark);
+#pragma warning restore WFO5001
         if (args.Contains("--settling-only"))
         {
             Console.WriteLine("Checking startup settling...");
-            CheckStartupSettling();
+                CheckStartupSettling();
             Console.WriteLine("Checking band handoffs...");
             CheckMultipleRangeHandoffs();
             Console.WriteLine("Checking watchdog...");
@@ -51,7 +55,7 @@ internal static class Program
                 && !Field<ListView>(form, "_lstRobotLockouts").CheckBoxes,
                 "The lockout tab must contain a selection list without delete checkboxes.");
             var robotCard = Field<CardGroupBox>(form, "_cardRobot");
-            robotCard.Size = new Size(420, 560);
+            robotCard.Size = new Size(420 * form.DeviceDpi / 96, 560 * form.DeviceDpi / 96);
             Application.DoEvents();
             Check(Field<ListView>(form, "_lstRobotClips").Height >= 100,
                 "The clips tab must leave usable space for its list on a narrow card.");
@@ -87,9 +91,42 @@ internal static class Program
             Call(form, "RefreshRobotLists");
             var clipList = Field<ListView>(form, "_lstRobotClips");
             var row = clipList.Items.Cast<ListViewItem>().Single(i => (long)i.Tag! == clipId);
+            robot.Store.SetDecodeMetadata(clipId, SignalKind.DigitalVoice, "Test metadata");
+            row.Selected = true;
+            var inspectorToggle = form.Controls.Find("toggleInspector", true).OfType<Button>().Single();
+            inspectorToggle.PerformClick();
+            Application.DoEvents();
+            var clipWorkspace = Field<SplitContainer>(form, "_clipWorkspace");
+            Check(!clipWorkspace.Panel2Collapsed &&
+                clipWorkspace.Panel1.Right <= clipWorkspace.Panel2.Left &&
+                clipWorkspace.Panel1.Width >= clipWorkspace.Panel1MinSize &&
+                clipWorkspace.Panel2.Width >= clipWorkspace.Panel2MinSize,
+                $"The inspector must open beside the clip list without overlap: collapsed={clipWorkspace.Panel2Collapsed}, first={clipWorkspace.Panel1.Bounds}, second={clipWorkspace.Panel2.Bounds}, size={clipWorkspace.ClientSize}, button={inspectorToggle.Enabled}/{inspectorToggle.Visible}.");
+            Check(form.Controls.Find("inspectorDecode", true).Single().Text.Contains("Test metadata"),
+                "The inspector must show selected clip decode metadata.");
+            Check(form.Controls.Find("inspectorDiagnostics", true).Single().Text.Contains("End reason: released"),
+                "The inspector must show selected clip skip and lockout diagnostics.");
+            robot.Logger.LogInfo("ScreenerBot", "Automatically skipped 146.5200 MHz", "no-speech");
+            Call(form, "RobotTick");
+            Check(form.Controls.Find("inspectorDiagnostics", true).Single().Text.Contains("no-speech"),
+                "The inspector must refresh recent automatic skip diagnostics.");
+            foreach (int width in new[] { 650, 420 })
+            {
+                robotCard.Width = width * form.DeviceDpi / 96;
+                Application.DoEvents();
+                Check(clipWorkspace.Panel1.Right <= clipWorkspace.Panel2.Left &&
+                    clipWorkspace.Panel1.Width >= clipWorkspace.Panel1MinSize &&
+                    clipWorkspace.Panel2.Width >= clipWorkspace.Panel2MinSize,
+                    "Inspector tracks must stay within bounds while resizing.");
+            }
+            inspectorToggle.PerformClick();
+            Application.DoEvents();
+            Check(clipWorkspace.Panel2Collapsed && clipWorkspace.Panel1.Width == clipWorkspace.ClientSize.Width,
+                "Collapsing the inspector must return its full track to the clip list.");
+            robot.Store.SetDecodeMetadata(clipId, null, null);
             Check(clipList.MultiSelect && clipList.CheckBoxes, "Clip list must support multiple selection and delete marks.");
             Check(clipList.Columns.Cast<ColumnHeader>().Select(c => c.Text).SequenceEqual(
-                new[] { "Mark", "Time", "MHz", "Class", "Sec", "Status", "Category", "Urgency", "Band / Use", "Transcript" })
+                new[] { "Mark", "Time", "MHz", "Class", "Sec", "Status", "Category", "Urgency", "Band / Use", "Transcript", "Signal kind" })
                 && row.SubItems.Count == clipList.Columns.Count,
                 "Each clip value must have its matching visible column.");
             Check(clipList.Columns[5].Text == "Status" && row.SubItems[3].Text == "CARRIER"
@@ -127,6 +164,23 @@ internal static class Program
             typeof(Button).GetMethod("OnClick", PrivateInstance)!.Invoke(deleteJunk, new object[] { EventArgs.Empty });
             Check(!robot.Store.GetClip(starredId)!.Deleted && !robot.Store.GetClip(pendingId)!.Deleted,
                 "Delete junk must keep starred and pending-AI carrier clips.");
+            long flaggedId = robot.Store.InsertClip(clip, null, 2);
+            robot.Store.SetRejectedTranscript(flaggedId, "*train noise*");
+            long digitalId = robot.Store.InsertClip(clip with { SignalKind = SignalKind.DataBurst }, null, 3);
+            robot.Store.SetRejectedTranscript(digitalId, "*noise*");
+            Call(form, "RefreshRobotLists");
+            row = clipList.Items.Cast<ListViewItem>().Single(i => (long)i.Tag! == flaggedId);
+            Check(row.SubItems[3].Text == "NOISE" && row.SubItems[5].Text == "transcript-junk" &&
+                clipList.Columns[10].Text == "Signal kind" &&
+                clipList.Items.Cast<ListViewItem>().Single(i => (long)i.Tag! == digitalId).SubItems[10].Text == "DataBurst",
+                "The grid must show transcript-junk status and signal kind separately.");
+            foreach (ListViewItem item in clipList.SelectedItems) item.Selected = false;
+            row.Selected = true;
+            Check(form.Controls.Find("inspectorDetails", true).Single().Text.Contains("*train noise*"),
+                "The inspector must retain the rejected transcript for review.");
+            typeof(Button).GetMethod("OnClick", PrivateInstance)!.Invoke(deleteJunk, new object[] { EventArgs.Empty });
+            Check(robot.Store.GetClip(flaggedId)!.Deleted && !robot.Store.GetClip(digitalId)!.Deleted,
+                "Delete junk must include flagged clips but protect digital metadata.");
             CheckClipDeletion(form, robot, directory);
             CheckDeleteAllClips(form, robot, directory);
             CheckMultiplePresetSelection(form, settings);
@@ -235,6 +289,8 @@ internal static class Program
 
     private static void CheckMultiplePresetSelection(Form1 form, ScanSettings settings)
     {
+        ((TabControl)form.Controls.Find("scanControls", true).Single()).SelectedIndex = 1;
+        Application.DoEvents();
         var presets = Field<CheckedPresetList>(form, "_lstPresets");
         _ = presets.Handle;
         presets.SetCheckedIndices(Array.Empty<int>());

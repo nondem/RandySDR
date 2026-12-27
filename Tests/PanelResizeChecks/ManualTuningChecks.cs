@@ -51,6 +51,14 @@ internal static class ManualTuningChecks
         tape.Enabled = false;
         Wheel(tape, -120, Keys.None);
         Check(tape.FrequencyHz == tape.MaximumHz, "Disabled tape must not tune.");
+        using var eventTape = new FrequencyTapeControl { FrequencyHz = 100_000_000, StepHz = 1000 };
+        var wheelEvent = new HandledMouseEventArgs(MouseButtons.None, 0, 0, 0, 60);
+        Call(eventTape, "OnMouseWheel", wheelEvent);
+        Check(wheelEvent.Handled && eventTape.FrequencyHz == 100_000_000,
+            "The WinForms wheel handler must consume and accumulate a partial delta.");
+        Wheel(eventTape, 60, Keys.None);
+        Check(eventTape.FrequencyHz == 100_001_000,
+            "The WinForms handler and deterministic wheel path must share their remainder.");
         using var image = new Bitmap(tape.Width, tape.Height);
         tape.DrawToBitmap(image, tape.ClientRectangle);
     }
@@ -162,6 +170,15 @@ internal static class ManualTuningChecks
             Check(selector.Value == 103.101m && changes == 1, "Tape changes must retune the selector exactly once.");
             selector.Value = 103.1m;
             Check(tape.FrequencyHz == 103_100_000 && changes == 2, "Selector changes must synchronize without feedback.");
+            Wheel(tape, 120, Keys.Control);
+            Check(tape.FrequencyHz == 103_110_000 && selector.Value == 103.11m && changes == 3,
+                "A modified tape wheel step must synchronize the selector exactly once.");
+            var digit = Field<TextBox[]>(selector, "digitBoxes")[9];
+            var digitPoint = new Point(digit.Left + digit.Width / 2, digit.Top + digit.Height / 2);
+            Check((bool)Call(selector, "ApplyWheel", digitPoint, 120)! &&
+                selector.Value == 103.110001m && tape.FrequencyHz == 103_110_001 && changes == 4,
+                "A selector wheel step must synchronize the tape exactly once.");
+            selector.Value = 103.1m;
             Check((long)Call(form, "SnapManualFrequency", 103_173_000L)! == 103_100_000,
                 "FM broadcast must snap relative to its 88.1 MHz raster origin.");
             Check((long)Call(form, "SnapManualFrequency", 27_555_888L)! == 27_555_000,

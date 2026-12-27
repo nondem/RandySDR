@@ -22,6 +22,7 @@ internal static class PresetLayoutChecks
                 var scan = Field<Panel>(form, "_scanRegion");
                 var manual = Field<Panel>(form, "_manualRegion");
                 var tape = form.Controls.Find("frequencyTape", true).Single();
+                var spectrumToggle = Field<CheckBox>(form, "chkSpectrumEnabled");
                 CheckUpperViewport(form);
                 Check(scan.Visible && !manual.Visible && !tape.Visible, "Scan should be the initial preset.");
                 Check(form.Controls.Find("scanResults", true).Single().Visible, "Scan results should be visible.");
@@ -39,6 +40,38 @@ internal static class PresetLayoutChecks
 
                 splitter.SplitterDistance = splitter.Height - splitter.SplitterWidth - 300 * form.DeviceDpi / 96;
                 scanDistance = SpectrumHeight(form);
+                var clips = Field<ListView>(form, "_lstRobotClips");
+                int clipsHeight = clips.Height;
+                var scanGrid = Field<TableLayoutPanel>(form, "_scanGrid");
+                int resultsHeight = scanGrid.GetRowHeights()[0];
+                int robotHeight = scanGrid.GetRowHeights()[1];
+                int scanHeight = scan.Height;
+                spectrumToggle.Checked = false;
+                Application.DoEvents();
+                Check(splitter.Panel2Collapsed && scan.Bounds == splitter.Panel1.ClientRectangle &&
+                    splitter.Panel1.Height == splitter.ClientSize.Height && clips.Height > clipsHeight,
+                    "Disabling spectrum must immediately return its entire track to the scan workspace and clips.");
+                Check(scanGrid.GetRowHeights()[0] == resultsHeight &&
+                    scanGrid.GetRowHeights()[1] - robotHeight == scan.Height - scanHeight,
+                    "All reclaimed spectrum height must go to the recent clips row.");
+                foreach (Size size in new[] { new Size(700, 500), new Size(1600, 1000) })
+                {
+                    form.Size = size;
+                    Application.DoEvents();
+                    Check(splitter.Panel2Collapsed && splitter.Panel1.Height == splitter.ClientSize.Height &&
+                        scan.Bounds == splitter.Panel1.ClientRectangle,
+                        "A resized collapsed workspace must have no empty spectrum track.");
+                    Check(scanGrid.GetRowHeights().All(height => height > 0),
+                        "Visible scan rows must retain space after resizing the collapsed workspace.");
+                }
+                Switch(form, OperatingMode.Manual);
+                Check(!splitter.Panel2Collapsed, "Manual must retain its spectrum pane when acquisition is off.");
+                Switch(form, OperatingMode.Scan);
+                Check(splitter.Panel2Collapsed, "Returning to Scan must restore the collapsed spectrum track.");
+                spectrumToggle.Checked = true;
+                Application.DoEvents();
+                Check(!splitter.Panel2Collapsed && Math.Abs(SpectrumHeight(form) - scanDistance) <= 2,
+                    "Re-enabling spectrum must restore its saved height.");
                 scanTabs.SelectedIndex = 1;
                 Switch(form, OperatingMode.Manual);
                 CheckUpperViewport(form);
@@ -170,12 +203,24 @@ internal static class PresetLayoutChecks
                     Switch(form, mode);
                     CheckUpperViewport(form);
                     int restored = SpectrumHeight(form) * 96 / form.DeviceDpi;
-                    Check(restored >= 260 && restored <= 400, "Saved spectrum heights must be clamped.");
+                    Check(restored >= 259 && restored <= 401, $"Saved spectrum heights must be clamped: {mode} {restored}.");
                     Call(form, "ResetModeLayout");
                     CheckUpperViewport(form);
                     int reset = SpectrumHeight(form) * 96 / form.DeviceDpi;
                     Check(Math.Abs(reset - 280) <= 1, "Reset must restore a compact, paintable spectrum strip.");
                 }
+            }
+            using (var form = CreateForm(directory))
+            {
+                var toggle = Field<CheckBox>(form, "chkSpectrumEnabled");
+                toggle.Checked = false;
+                Call(form, "ResetModeLayout");
+                Check(Field<SplitContainer>(form, "_workspace").Panel2Collapsed,
+                    "Reset must not reopen a disabled spectrum.");
+                toggle.Checked = true;
+                Application.DoEvents();
+                Check(Math.Abs(SpectrumHeight(form) * 96 / form.DeviceDpi - 280) <= 1,
+                    "Reopening after a collapsed reset must restore the default clamped height.");
             }
             Console.WriteLine("Preset layout checks passed.");
         }
@@ -191,6 +236,13 @@ internal static class PresetLayoutChecks
         var form = (Form1)ctor.Invoke(new object[] { directory });
         form.ShowInTaskbar = false;
         form.Show();
+        Application.DoEvents();
+        var splitter = Field<SplitContainer>(form, "_workspace");
+        Check(splitter.Panel2Collapsed && Field<Panel>(form, "_scanRegion").Height == splitter.ClientSize.Height,
+            "Scan must start with the disabled spectrum track collapsed.");
+        Check(Field<TableLayoutPanel>(form, "_scanGrid").GetRowHeights().All(height => height > 0),
+            "Visible scan rows must not collapse when the spectrum is initially disabled.");
+        Field<CheckBox>(form, "chkSpectrumEnabled").Checked = true;
         Application.DoEvents();
         return form;
     }

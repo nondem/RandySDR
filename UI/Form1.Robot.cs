@@ -14,6 +14,8 @@ namespace RandySDR
         private ComboBox _cmbRobotLockout = null!;
         private Label _lblRobotStatus = null!;
         private ListView _lstRobotClips = null!, _lstRobotLockouts = null!;
+        private SplitContainer _clipWorkspace = null!;
+        private TextBox _inspectorDetails = null!, _inspectorDiagnostics = null!, _inspectorDecode = null!;
         private readonly HashSet<long> _markedClips = new();
         private readonly HashSet<long> _junkClips = new();
         private bool _refreshingRobotLists;
@@ -35,6 +37,10 @@ namespace RandySDR
                     () => _scanner?.CurrentStepHz ?? _scanSettings.StepKHz * 1000.0);
                 _robot.SetModeProvider(() => GetDemodulationMode().ToString());
                 _robot.Changed += () => _robotDirty = true;
+                _robot.Logger.EntryAdded += (_, entry) =>
+                {
+                    if (entry.Message.StartsWith("Automatically skipped ", StringComparison.Ordinal)) _robotDirty = true;
+                };
             }
             catch (Exception ex)
             {
@@ -66,7 +72,7 @@ namespace RandySDR
                 settings.ShowDialog(this);
             };
 
-            _lstRobotClips = NewRobotList(true, "Mark", 55, "Time", 80, "MHz", 90, "Class", 80, "Sec", 50, "Status", 120, "Category", 100, "Urgency", 70, "Band / Use", 165, "Transcript", 240);
+            _lstRobotClips = NewRobotList(true, "Mark", 55, "Time", 80, "MHz", 90, "Class", 80, "Sec", 50, "Status", 120, "Category", 100, "Urgency", 70, "Band / Use", 165, "Transcript", 240, "Signal kind", 110);
             _lstRobotClips.ShowItemToolTips = true;
             _lstRobotClips.ColumnWidthChanged += (_, e) =>
             {
@@ -93,11 +99,36 @@ namespace RandySDR
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            var clipsSection = ListSection(null, _lstRobotClips, btnPlay, btnStar, btnWrong, btnRedo, btnOpen, btnDelete, btnDeleteJunk, btnDeleteAll);
+            _clipWorkspace = new SplitContainer
+            {
+                Name = "clipWorkspace", Dock = DockStyle.Fill, Size = new Size(800, 300),
+                SplitterWidth = 6, Panel1MinSize = 160, Panel2MinSize = 160, SplitterDistance = 500
+            };
+            _clipWorkspace.Panel1.Controls.Add(_lstRobotClips);
+            var inspector = new TabControl { Name = "clipInspector", Dock = DockStyle.Fill };
+            _inspectorDetails = AddInspectorTab(inspector, "Clip details", "inspectorDetails");
+            _inspectorDiagnostics = AddInspectorTab(inspector, "Skip / Lockout", "inspectorDiagnostics");
+            _inspectorDecode = AddInspectorTab(inspector, "Decode / Metadata", "inspectorDecode");
+            _clipWorkspace.Panel2.Controls.Add(inspector);
+            _clipWorkspace.Panel2Collapsed = true;
+            var clipsSection = ListSection(null, _clipWorkspace, btnPlay, btnStar, btnWrong, btnRedo, btnOpen, btnDelete, btnDeleteJunk, btnDeleteAll);
             clipsSection.Controls.RemoveAt(0);
             var clipHeader = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty };
             var btnDetails = new Button { Text = "View details", AutoSize = true, Enabled = false };
+            var btnInspector = new Button { Name = "toggleInspector", Text = "Inspector ▸", AutoSize = true,
+                AccessibleName = "Toggle clip inspector" };
+            btnInspector.Click += (_, _) =>
+            {
+                _clipWorkspace.Panel2Collapsed = !_clipWorkspace.Panel2Collapsed;
+                if (!_clipWorkspace.Panel2Collapsed)
+                    _clipWorkspace.SplitterDistance = PanelLayoutEngine.ClampSplitterDistance(
+                        _clipWorkspace.ClientSize.Width - 280 * DeviceDpi / 96, _clipWorkspace.ClientSize.Width,
+                        _clipWorkspace.SplitterWidth, _clipWorkspace.Panel1MinSize, _clipWorkspace.Panel2MinSize);
+                btnInspector.Text = _clipWorkspace.Panel2Collapsed ? "Inspector ▸" : "Inspector ◂";
+                UpdateClipInspector();
+            };
             clipHeader.Controls.Add(btnDetails);
+            clipHeader.Controls.Add(btnInspector);
             clipsSection.Controls.Add(clipHeader, 0, 0);
             var lockSection = ListSection("Suggestions / automatic lockouts", _lstRobotLockouts, btnAccept, btnRestore);
             var tabs = new TabControl { Dock = DockStyle.Fill, Name = "tabsRobot" };
@@ -244,7 +275,7 @@ namespace RandySDR
             var btnDeleteMarked = NewButton("Delete marked");
             var clipTip = new ToolTip();
             clipTip.SetToolTip(_lstRobotClips, "Select rows with Ctrl or Shift, or check the Mark boxes to delete marked clips.");
-            clipTip.SetToolTip(btnDeleteJunk, "Delete visible unstarred carrier, tone and noise clips without transcripts or pending/failed AI.");
+            clipTip.SetToolTip(btnDeleteJunk, "Delete visible unstarred carrier, tone and noise clips without accepted transcripts or pending/failed AI, including flagged transcript junk. Digital kinds are kept.");
             clipTip.SetToolTip(btnDeleteAll, "Delete every clip in the log, including clips not shown, starred clips and queued clips.");
             clipHeader.Controls.Add(btnMarkDelete);
             clipHeader.Controls.Add(btnUnmarkDelete);
@@ -287,7 +318,11 @@ namespace RandySDR
                 btnDeleteJunk.Enabled = _junkClips.Count > 0;
                 btnDeleteAll.Enabled = _lstRobotClips.Items.Count > 0;
             };
-            _lstRobotClips.SelectedIndexChanged += (_, _) => _updateClipActions();
+            _lstRobotClips.SelectedIndexChanged += (_, _) =>
+            {
+                _updateClipActions();
+                if (!_refreshingRobotLists) UpdateClipInspector();
+            };
             _lstRobotClips.ItemChecked += (_, _) => _updateClipActions();
             _updateClipActions();
             // Add sorting on column click (skip delete checkbox column)
@@ -413,6 +448,7 @@ namespace RandySDR
             };
             _lstRobotLockouts.SelectedIndexChanged += (_, _) => _updateLockoutActions();
             _updateLockoutActions();
+            UpdateClipInspector();
 
             _robotTimer.Tick += (_, _) => RobotTick();
             _robotTimer.Start();
@@ -434,6 +470,46 @@ namespace RandySDR
             var lv = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true, MultiSelect = multi, HideSelection = false, Margin = new Padding(0, 4, 0, 4), CheckBoxes = multi };
             for (int i = 0; i < cols.Length; i += 2) lv.Columns.Add((string)cols[i], (int)cols[i + 1]);
             return lv;
+        }
+
+        private static TextBox AddInspectorTab(TabControl tabs, string title, string name)
+        {
+            var page = new TabPage(title) { BackColor = CardGroupBox.CardColor };
+            var text = new TextBox
+            {
+                Name = name, AccessibleName = title, Dock = DockStyle.Fill, Multiline = true,
+                ReadOnly = true, ScrollBars = ScrollBars.Vertical
+            };
+            page.Controls.Add(text);
+            tabs.TabPages.Add(page);
+            return text;
+        }
+
+        private void UpdateClipInspector()
+        {
+            if (_inspectorDetails == null) return;
+            string skips = _robot == null ? "" : string.Join("\r\n", _robot.Logger.GetLast(100)
+                .Where(e => e.Message.StartsWith("Automatically skipped ", StringComparison.Ordinal))
+                .Take(5).Select(e => $"{e.Timestamp.ToLocalTime():g}: {e.Message} - {e.Details}"));
+            string recentSkips = "\r\n\r\nRecent skips:\r\n" + (skips.Length == 0 ? "None in recent log." : skips);
+            var selected = _lstRobotClips.SelectedItems.Cast<ListViewItem>().FirstOrDefault();
+            var clip = selected?.Tag is long id ? _robot?.Store.GetClip(id) : null;
+            if (clip == null || clip.Deleted)
+            {
+                _inspectorDetails.Text = "Select a clip to inspect.";
+                _inspectorDiagnostics.Text = "Select a clip to see lockout diagnostics." + recentSkips;
+                _inspectorDecode.Text = "No decode metadata available.";
+                return;
+            }
+            _inspectorDetails.Text = $"{clip.StartUtc.ToLocalTime():g}\r\n{clip.Hz / 1e6:0.0000} MHz | {clip.Mode} | {clip.BandContext}\r\n" +
+                $"{clip.Class} | {clip.DurationSec:0.0} s | {clip.Status}\r\n\r\nSummary: {clip.Summary}\r\n\r\nTranscript: {clip.Transcript}" +
+                (clip.RejectedTranscript == null ? "" : $"\r\n\r\nFlagged transcript: {clip.RejectedTranscript}");
+            var lockouts = _robot!.Store.Lockouts("suggested", "active").Where(l => l.Key == clip.Key).ToList();
+            _inspectorDiagnostics.Text = $"End reason: {clip.EndReason}\r\nLockout ID: {clip.LockoutId?.ToString() ?? "none"}\r\n" +
+                (lockouts.Count == 0 ? "No active or suggested lockouts." :
+                    string.Join("\r\n", lockouts.Select(l => $"{l.Status}: {l.Reason} (until {l.ExpiresUtc.ToLocalTime():g})"))) + recentSkips;
+            _inspectorDecode.Text = $"Signal kind: {clip.SignalKind?.ToString() ?? "not available"}\r\n\r\n" +
+                (clip.DecodeSummary ?? "No decode metadata available.");
         }
 
         private static string TruncateRobotBandLabel(string text, Font font, int columnWidth)
@@ -463,7 +539,8 @@ namespace RandySDR
         }
 
         private static bool IsDeletableJunk(ClipRow clip) =>
-            !clip.Starred && clip.Transcript.Length == 0 && (clip.Class is "CARRIER" or "TONE" or "NOISE")
+            !clip.Starred && clip.SignalKind is not (SignalKind.DigitalVoice or SignalKind.DataBurst)
+            && clip.Transcript.Length == 0 && (clip.Class is "CARRIER" or "TONE" or "NOISE")
             && clip.Status is not ("ai-queued" or "ai-queue-full" or "ai-failed" or "audio-unavailable");
 
         private void RobotTick()
@@ -548,7 +625,7 @@ namespace RandySDR
                             "", c.StartUtc.ToLocalTime().ToString("HH:mm:ss"), (c.Hz / 1e6).ToString("0.0000"),
                             (c.Starred ? "* " : "") + c.Class, c.DurationSec.ToString("0"), c.Status,
                             c.Category, c.Urgency.ToString(), TruncateRobotBandLabel(c.BandContext, _lstRobotClips.Font,
-                                _lstRobotClips.Columns[RobotBandColumn].Width), c.Transcript
+                                _lstRobotClips.Columns[RobotBandColumn].Width), c.Transcript, c.SignalKind?.ToString() ?? "—"
                         }) { Tag = c.Id, ToolTipText = c.BandContext };
                         _lstRobotClips.Items.Add(item);
                         item.Checked = _markedClips.Contains(c.Id);
@@ -576,6 +653,7 @@ namespace RandySDR
                 }
                 finally { _lstRobotLockouts.EndUpdate(); }
                 _updateLockoutActions();
+                UpdateClipInspector();
                 _robotError = null;
             }
             catch (Exception ex)

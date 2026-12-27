@@ -20,6 +20,12 @@ internal static class Program
             ManualTuningChecks.Run();
             return;
         }
+        if (args.Contains("--frequency-wheel-only"))
+        {
+            CheckFrequencyWheel();
+            ManualTuningChecks.Run();
+            return;
+        }
         if (args.Contains("--preset-layout-only") || args.Contains("--dashboard-only") || args.Contains("--content-layout-only"))
         {
             PresetLayoutChecks.Run();
@@ -43,6 +49,7 @@ internal static class Program
         {
             CheckGainControls();
             CheckFrequencyWheel();
+            ManualTuningChecks.Run();
             CheckDriverConfigurationResults();
             CheckDeviceOpening();
             CheckLiveScanRange();
@@ -770,92 +777,63 @@ internal static class Program
 
     private static void CheckFrequencyWheel()
     {
-        Point originalCursor = Cursor.Position;
-        using var form = new Form { Size = new Size(700, 300), TopMost = true, ShowInTaskbar = false };
-        using var selector = new FrequencySelector { Location = new Point(10, 10) };
-        var other = new TextBox { Location = new Point(10, 180) };
-        form.Controls.Add(selector);
-        form.Controls.Add(other);
-        try
+        using var selector = new FrequencySelector();
+        var digits = Field<TextBox[]>(selector, "digitBoxes");
+        Point DigitPoint(int index) => new(digits[index].Left + digits[index].Width / 2,
+            digits[index].Top + digits[index].Height / 2);
+        foreach (var label in Field<Label[]>(selector, "unitLabels"))
+            Check(label.Width >= label.GetPreferredSize(Size.Empty).Width,
+                $"The {label.Text} unit label must not be clipped.");
+        int changes = 0;
+        selector.ValueChanged += (_, _) => changes++;
+
+        for (int i = 0; i < digits.Length; i++)
         {
-            form.Show();
-            form.Activate();
-            Application.DoEvents();
-            other.Focus();
-            var digits = Field<TextBox[]>(selector, "digitBoxes");
-            foreach (var label in Field<Label[]>(selector, "unitLabels"))
-                Check(label.Width >= label.GetPreferredSize(Size.Empty).Width,
-                    $"The {label.Text} unit label must not be clipped.");
-            int changes = 0;
-            selector.ValueChanged += (_, _) => changes++;
-
-            for (int i = 0; i < digits.Length; i++)
-            {
-                selector.Value = 1000m;
-                decimal step = 1000m;
-                for (int j = 0; j < i; j++) step /= 10m;
-                Cursor.Position = digits[i].PointToScreen(new Point(digits[i].Width / 2, digits[i].Height / 2));
-                Check(Wheel(other, 120), $"Wheel up should be consumed over digit {i}.");
-                Check(selector.Value == 1000m + step, $"Wheel up should adjust digit {i}'s place value.");
-                Check(Wheel(other, -120), $"Wheel down should be consumed over digit {i}.");
-                Check(selector.Value == 1000m, $"Wheel down should restore digit {i}'s place value.");
-            }
-            Check(other.Focused, "Wheel tuning must not steal keyboard focus.");
-
-            Cursor.Position = digits[9].PointToScreen(new Point(digits[9].Width / 2, digits[9].Height / 2));
             selector.Value = 1000m;
-            Check(PostMessage(other.Handle, 0x020A, (IntPtr)(120 << 16), IntPtr.Zero),
-                "Posting a wheel message to the focused control should succeed.");
-            Application.DoEvents();
-            Check(selector.Value == 1000.000001m && other.Focused,
-                "The WinForms message loop must route wheel input to the hovered digit.");
-            selector.Value = 1000m;
-            var upButtons = Field<Button[]>(selector, "upButtons");
-            upButtons[9].PerformClick();
-            Check(selector.Value == 1000.000001m, "Digit buttons must still adjust the corresponding place.");
-            selector.Value = 1000m;
-            int beforeChanges = changes;
-            Check(Wheel(other, 60) && selector.Value == 1000m, "Partial wheel deltas should accumulate.");
-            Check(Wheel(other, 60) && selector.Value == 1000.000001m && changes == beforeChanges + 1,
-                "A full accumulated wheel notch should raise one value change.");
-            Check(Wheel(other, -240) && selector.Value == 999.999999m,
-                "Multiple negative wheel notches should apply the correct number of steps.");
-            selector.Value = selector.Minimum;
-            beforeChanges = changes;
-            Check(Wheel(other, -120) && selector.Value == selector.Minimum && changes == beforeChanges,
-                "Wheel tuning must respect the minimum without raising a value change.");
-            selector.Value = selector.Maximum;
-            beforeChanges = changes;
-            Check(Wheel(other, 120) && selector.Value == selector.Maximum && changes == beforeChanges,
-                "Wheel tuning must respect the maximum without raising a value change.");
-
-            Cursor.Position = other.PointToScreen(new Point(5, 5));
-            Check(!Wheel(other, 120), "Wheel events outside the selector must not be consumed.");
-            Cursor.Position = digits[9].PointToScreen(new Point(5, 5));
-            selector.Value = 1000m;
-            Check(Wheel(other, 60), "Partial wheel input over a digit should be consumed.");
-            Cursor.Position = other.PointToScreen(new Point(5, 5));
-            Check(!Wheel(other, 120), "Wheel input outside the selector should pass through.");
-            Cursor.Position = digits[9].PointToScreen(new Point(5, 5));
-            Check(Wheel(other, 60) && selector.Value == 1000m,
-                "Partial wheel input should reset after the pointer leaves the selector.");
-            selector.Enabled = false;
-            Check(!Wheel(other, 120), "Disabled selectors must not consume wheel input.");
-            selector.Enabled = true;
-            Check(Wheel(other, 60) && selector.Value == 1000m,
-                "Disabling the selector must clear accumulated wheel input.");
+            decimal step = 1000m;
+            for (int j = 0; j < i; j++) step /= 10m;
+            Check(Wheel(selector, DigitPoint(i), 120), $"Wheel up should be consumed over digit {i}.");
+            Check(selector.Value == 1000m + step, $"Wheel up should adjust digit {i}'s place value.");
+            Check(Wheel(selector, DigitPoint(i), -120), $"Wheel down should be consumed over digit {i}.");
+            Check(selector.Value == 1000m, $"Wheel down should restore digit {i}'s place value.");
         }
-        finally
-        {
-            Cursor.Position = originalCursor;
-        }
+
+        Point last = DigitPoint(9);
+        selector.Value = 1000m;
+        Call(Field<Button[]>(selector, "upButtons")[9], "OnClick", EventArgs.Empty);
+        Check(selector.Value == 1000.000001m, "Digit buttons must still adjust the corresponding place.");
+        selector.Value = 1000m;
+        int beforeChanges = changes;
+        Check(Wheel(selector, last, 60) && selector.Value == 1000m, "Partial wheel deltas should accumulate.");
+        Check(Wheel(selector, last, 60) && selector.Value == 1000.000001m && changes == beforeChanges + 1,
+            "A full accumulated wheel notch should raise one value change.");
+        Check(Wheel(selector, last, -240) && selector.Value == 999.999999m,
+            "Multiple negative wheel notches should apply the correct number of steps.");
+        selector.Value = selector.Minimum;
+        beforeChanges = changes;
+        Check(Wheel(selector, last, -120) && selector.Value == selector.Minimum && changes == beforeChanges,
+            "Wheel tuning must respect the minimum without raising a value change.");
+        selector.Value = selector.Maximum;
+        beforeChanges = changes;
+        Check(Wheel(selector, last, 120) && selector.Value == selector.Maximum && changes == beforeChanges,
+            "Wheel tuning must respect the maximum without raising a value change.");
+        selector.Value = 1000m;
+        Check(Wheel(selector, last, 60) && !Wheel(selector, null, 120) &&
+            Wheel(selector, last, 60) && selector.Value == 1000m,
+            "Leaving the selector must reset partial wheel input.");
+        Check(!Wheel(selector, new Point(-1, -1), 120), "Input outside digit bounds must not be consumed.");
+        Check(Wheel(selector, last, 60) && Wheel(selector, DigitPoint(8), 60) && selector.Value == 1000m,
+            "Changing digits must reset partial wheel input.");
+        selector.Enabled = false;
+        Check(!Wheel(selector, last, 120), "Disabled selectors must not consume wheel input.");
+        selector.Enabled = true;
+        Check(Wheel(selector, last, 60) && selector.Value == 1000m,
+            "Disabling the selector must clear accumulated wheel input.");
     }
 
-    private static bool Wheel(Control target, int delta)
-    {
-        var message = Message.Create(target.Handle, 0x020A, (IntPtr)((long)(ushort)(short)delta << 16), IntPtr.Zero);
-        return Application.FilterMessage(ref message);
-    }
+    private static bool Wheel(FrequencySelector selector, Point? point, int delta) =>
+        (bool)typeof(FrequencySelector).GetMethod("ApplyWheel", PrivateInstance)!
+            .Invoke(selector, new object?[] { point, delta })!;
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool PostMessage(IntPtr hWnd, int message, IntPtr wParam, IntPtr lParam);

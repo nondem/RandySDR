@@ -69,6 +69,7 @@ internal static class Program
         BandChannelChecks();
         StoreChecks();
         MigrationPipelineChecks();
+        TranscriptionFilterChecks();
         RecentClipBandColumnChecks();
         IncomingTranscriptionChecks();
         DurableAiChecks();
@@ -297,6 +298,44 @@ internal static class Program
                 Check(WaitFor(111, "transcribed") is
                     { Class: "UNCERTAIN", RmsDb: null, Transcript: "without triage" },
                     "optional transcription works while ClipAnalyzer is bypassed");
+
+                const double filteredHz = 154_000_000;
+                long filteredKey = LockoutPolicy.ChannelKey(filteredHz, 25_000);
+                string[] junk = { "*BOOM*", "*train noise*", "[tires rattling]", "Thank you. Thank you." };
+                for (int i = 0; i < junk.Length; i++)
+                {
+                    string output = junk[i];
+                    responses.Enqueue(() => Task.FromResult(output));
+                    Record(120 + i, SpeechLike(2), filteredHz);
+                    var flagged = WaitFor(120 + i, "transcript-junk");
+                    Check(flagged is { Class: "NOISE", Transcript: "", Status: "transcript-junk" }
+                        && flagged.RejectedTranscript == output && File.Exists(flagged.Path),
+                        $"junk transcript {i + 1} is flagged and retained for review");
+                }
+                Check(!store.HasVoice(filteredKey, DateTime.UtcNow.AddHours(-1))
+                    && store.History(filteredKey, DateTime.UtcNow.AddHours(-1)).All(h => h.Class == ClipClass.Uncertain)
+                    && !store.HasOpenLockout(filteredKey),
+                    "flagged transcripts neither protect as voice nor become automatic lockout evidence");
+                var retry = store.RecentClips(20).Single(c => c.LockId == 121);
+                responses.Enqueue(() => Task.FromResult("clear speech"));
+                controller.Reprocess(retry.Id);
+                Check(WaitFor(121, "transcribed") is
+                    { Class: "UNCERTAIN", Transcript: "clear speech", RejectedTranscript: null },
+                    "a successful re-run clears the junk flag and restores uncertain audio classification");
+                var correction = store.RecentClips(20).Single(c => c.LockId == 120);
+                controller.MarkWrong(correction.Id);
+                Check(store.GetClip(correction.Id) is { Class: "VOICE", Status: "needs-review", Wrong: true }
+                    && store.HasVoice(filteredKey, DateTime.UtcNow.AddHours(-1)),
+                    "a user correction protects a flagged clip");
+                responses.Enqueue(() => Task.FromResult("unit five [noise] proceed"));
+                Record(125, SpeechLike(2), filteredHz);
+                Check(WaitFor(125, "transcribed") is { Transcript: "unit five [noise] proceed" },
+                    "speech mixed with a caption remains a transcript");
+                var previousSpeech = store.RecentClips(20).Single(c => c.LockId == 102);
+                responses.Enqueue(() => Task.FromResult("*BOOM*"));
+                controller.Reprocess(previousSpeech.Id);
+                Check(WaitFor(102, "transcribed") is { Transcript: "uncertain speech", RejectedTranscript: null },
+                    "junk from a re-run does not replace an accepted transcript");
             }
 
             using (var retention = new RobotStore(Path.Combine(dir, "retention.db")))
@@ -309,10 +348,16 @@ internal static class Program
                 retention.SetTranscript(transcriptId, "speech");
                 long pendingId = retention.InsertClip(old, toneMetrics, 2, true);
                 long junkId = retention.InsertClip(old, toneMetrics, 3);
+                long flaggedId = retention.InsertClip(old, toneMetrics, 4);
+                retention.SetRejectedTranscript(flaggedId, "*BOOM*");
+                long digitalId = retention.InsertClip(old with { SignalKind = SignalKind.DataBurst }, toneMetrics, 5);
                 retention.PurgeAudio(30, 3, now);
                 Check(!retention.GetClip(transcriptId)!.Deleted && !retention.GetClip(pendingId)!.Deleted
+                    && !retention.GetClip(flaggedId)!.Deleted && !retention.GetClip(digitalId)!.Deleted
                     && retention.GetClip(junkId)!.Deleted,
                     "transcribed and pending clips use voice retention despite non-voice triage");
+                Check(retention.History(5, now.AddDays(-30)).Single().Class == ClipClass.Uncertain,
+                    "digital-kind clips cannot become automatic noise lockout evidence");
                 retention.SetWrong(transcriptId, true);
                 Check(!retention.HasVoice(1, now.AddDays(-30))
                     && retention.History(1, now.AddDays(-30)).Single().Class == ClipClass.Tone,
@@ -491,9 +536,21 @@ internal static class Program
         var res = new ClipResult(info, "x.wav", now, 5, 4, "released", false);
         long key = LockoutPolicy.ChannelKey(146_520_000, 25_000);
         long id = s.InsertClip(res, ClipAnalyzer.Analyze(Tone(1000, 2), Sr), key);
+        Check(s.GetClip(id) is { SignalKind: null, DecodeSummary: null }, "unavailable decode metadata remains null");
+        s.SetDecodeMetadata(id, SignalKind.DataBurst, "packet metadata");
+        Check(s.GetClip(id) is { SignalKind: SignalKind.DataBurst, DecodeSummary: "packet metadata" },
+            "decode metadata can be populated after recording");
+        using (var metadataStore = new RobotStore(":memory:"))
+        {
+            long digitalId = metadataStore.InsertClip(res with { SignalKind = SignalKind.DigitalVoice, DecodeSummary = "digital",
+                SquelchTailStartSec = 3.5 }, null, key);
+            Check(metadataStore.GetClip(digitalId) is { SignalKind: SignalKind.DigitalVoice, DecodeSummary: "digital",
+                SquelchTailStartSec: 3.5 },
+                "recorded decode metadata and squelch tail are persisted");
+        }
         Check(id > 0 && s.GetClip(id) is { Class: "TONE", Status: "non-voice" }, "non-voice clip has final triage status");
         Check(s.GetClip(id)?.BandContext == "2m • Simplex call"
-            && s.RecentClips(10).Single().BandContext == "2m • Simplex call",
+            && s.RecentClips(10).Single(c => c.Id == id).BandContext == "2m • Simplex call",
             "new clip stores band context for all clip reads");
         long voiceId = s.InsertClip(res, ClipAnalyzer.Analyze(SpeechLike(4), Sr), key);
         Check(s.GetClip(voiceId)?.Status == "analyzed", "voice is not marked non-voice");
@@ -586,8 +643,10 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
             }
 
             var store = new RobotStore(path);
-            Check(store.GetClip(1) is { Transcript: "preserved transcript", RmsDb: null, BandContext: "2m • Simplex call" },
+            Check(store.GetClip(1) is { Transcript: "preserved transcript", RmsDb: null, BandContext: "2m • Simplex call",
+                SignalKind: null, DecodeSummary: null },
                 "legacy database migration preserves existing records and unknown metrics");
+            store.SetDecodeMetadata(1, SignalKind.CarrierSpur, "test decode");
             var config = new RobotConfig { ClipFolder = dir, MinFreeGb = 0, Transcribe = true, Classify = false, AnalyzeClips = true };
             Func<string, CancellationToken, Task<string>> fakeTranscribe = (_, _) => Task.FromResult("test speech");
             var constructor = typeof(RobotController).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null,
@@ -607,6 +666,8 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',42,1,3,'VOICE',2
             }
             using var reopened = new RobotStore(path);
             Check(reopened.GetClip(1)?.Transcript == "preserved transcript", "migration is idempotent on reopen");
+            Check(reopened.GetClip(1) is { SignalKind: SignalKind.CarrierSpur, DecodeSummary: "test decode" },
+                "decode metadata survives reopening a migrated database");
             Check(reopened.RecentClips(10).Single(c => c.LockId == 100).Transcript == "test speech",
                 "new transcript persists after reopening migrated database");
             Check(reopened.RecentClips(10).Single(c => c.LockId == 100).BandContext == "2m • Simplex call",
@@ -687,6 +748,67 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',1,1,3,'VOICE',2,
         Check(!WhisperTranscriber.IsRepetitiveLoop("unit five respond to main street"), "normal text passes");
     }
 
+    private static void TranscriptionFilterChecks()
+    {
+        var config = new RobotConfig();
+        foreach (string caption in new[] { "*BOOM*", "*train noise*", "[tires rattling]", "(music)" })
+            Check(TranscriptJunkClassifier.IsJunk(caption, 12, config), $"caption flagged: {caption}");
+        Check(TranscriptJunkClassifier.IsJunk("Thank you. THANK YOU!", 4, config)
+            && !TranscriptJunkClassifier.IsJunk("Thank you.", 4.1, config)
+            && !TranscriptJunkClassifier.IsJunk("Thank you, unit five", 2, config)
+            && !TranscriptJunkClassifier.IsJunk("unit five [noise] copy", 2, config),
+            "filler filtering respects full transcript and clip duration");
+        config.WhisperShortClipFillerPhrases = new[] { "copy that", "copy that again" };
+        Check(TranscriptJunkClassifier.IsJunk("copy that again, copy that", 3, config)
+            && !TranscriptJunkClassifier.IsJunk("thank you", 3, config),
+            "configured filler phrases replace the defaults and can overlap");
+        config.WhisperShortClipFillerPhrases = Array.Empty<string>();
+        Check(!TranscriptJunkClassifier.IsJunk("thank you", 2, config), "empty filler list disables phrase filtering");
+
+        Check(WhisperTranscriber.PrepareAudio(new float[Sr * 3], Sr).Length == 0,
+            "silent audio is gated before model loading");
+        Check(WhisperTranscriber.PrepareAudio(Tone(1000, 3), Sr).Length == 0,
+            "steady tone is gated before transcription");
+        var voice = SpeechLike(2);
+        var padded = new float[Sr * 6];
+        voice.CopyTo(padded, Sr * 2);
+        var prepared = WhisperTranscriber.PrepareAudio(padded, Sr);
+        Check(prepared.Length >= voice.Length && prepared.Length < Sr * 3,
+            "dead leading and trailing frames are trimmed while voice is retained");
+        var closedNoise = SpeechLike(2).Concat(Noise(3, 0.1)).ToArray();
+        Check(WhisperTranscriber.PrepareAudio(closedNoise, Sr, 2).Length <= (int)(Sr * 2.3),
+            "confidently non-speech closed-squelch tail is trimmed");
+        var closedSpeech = SpeechLike(2).Concat(SpeechLike(3)).ToArray();
+        Check(WhisperTranscriber.PrepareAudio(closedSpeech, Sr, 2).Length > Sr * 4,
+            "speech-like closed-squelch audio is preserved");
+        Check(!WhisperTranscriber.AcceptSegment("unit five", 0.7, 0.6)
+            && WhisperTranscriber.AcceptSegment("unit five", 0.5, 0.6)
+            && !WhisperTranscriber.AcceptSegment(string.Concat(Enumerable.Repeat("repeated ", 100)), 0.1, 0.6),
+            "segment no-speech and compression thresholds reject suspect output");
+
+        string directory = Path.Combine(Path.GetTempPath(), "RandySDR-whisper-gate-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string path = Path.Combine(directory, "silence.wav");
+            using (var wav = new WavClipWriter(path, Sr)) wav.Write(new float[Sr * 3]);
+            using var transcriber = new WhisperTranscriber(() => new RobotConfig());
+            Check(transcriber.TranscribeAsync(path, CancellationToken.None).GetAwaiter().GetResult() == ""
+                && transcriber.Status == "No speech-like audio" && File.Exists(path),
+                "silent WAV is skipped without a model download or deleting its audio");
+            var store = new RobotStore(Path.Combine(directory, "robot.db"));
+            long id = store.InsertClip(new ClipResult(new ClipInfo(1, 150_000_000, "NFM", 10), path,
+                DateTime.UtcNow, 3, 0, "released", false), null, 1, true);
+            using (var controller = new RobotController(new RobotConfig { ClipFolder = directory, Transcribe = true }, store, () => 25_000))
+            {
+                Check(SpinWait.SpinUntil(() => store.GetClip(id)?.Status == "no-speech", TimeSpan.FromSeconds(10))
+                    && controller.Whisper.Status == "No speech-like audio" && File.Exists(path),
+                    "the queued silent clip is tagged no-speech without loading Whisper or deleting audio");
+            }
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     private static void RecorderChecks()
     {
         string dir = Path.Combine(Path.GetTempPath(), "RandySDR-robot-" + Guid.NewGuid());
@@ -724,7 +846,7 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',1,1,3,'VOICE',2,
             rec.Drain();
             var continuous = results.Single(r => r.Info.LockId == 3);
             Check(!continuous.Deleted && Math.Abs(continuous.DurationSec - 7) < 0.001
-                && Math.Abs(continuous.OpenSec - 5) < 0.001,
+                && Math.Abs(continuous.OpenSec - 5) < 0.001 && continuous.SquelchTailStartSec == null,
                 "closed-squelch audio is retained without splitting the lock");
             var closedAudio = File.ReadAllBytes(continuous.Path);
             Check(closedAudio.Skip(44 + (int)(2.5 * Sr) * 2).Take(Sr * 4).Any(b => b != 0),
@@ -764,8 +886,25 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',1,1,3,'VOICE',2,
             var boundary = maxResults.Where(r => r.Info.LockId == 6).ToArray();
             Check(boundary.Length == 2 && boundary[0].DurationSec == 2
                 && Math.Abs(boundary.Sum(r => r.DurationSec) - 2.1) < 0.0001
-                && boundary.All(r => r.OpenSec == 0),
+                && boundary.All(r => r.OpenSec == 0 && r.SquelchTailStartSec == null),
                 "blocks crossing the length limit split exactly without losing closed-squelch samples");
+            limited.Begin(new ClipInfo(8, 460_000_000, "NFM", 10));
+            Feed(limited, SpeechLike(1), true);
+            Feed(limited, Noise(2.5, 0.1), false);
+            limited.End("released");
+            limited.Drain();
+            var splitTail = maxResults.Where(r => r.Info.LockId == 8).ToArray();
+            Check(splitTail.Length == 2 && splitTail[0].SquelchTailStartSec == 1
+                && splitTail[1].SquelchTailStartSec == null,
+                "squelch-tail boundaries remain segment-relative across a split");
+            rec.Begin(new ClipInfo(7, 155_000_000, "NFM", 10));
+            Feed(rec, SpeechLike(1), true);
+            Feed(rec, Noise(3, 0.05), false);
+            rec.End("released");
+            rec.Drain();
+            var tailClip = results.Single(r => r.Info.LockId == 7);
+            Check(tailClip.SquelchTailStartSec == 1 && tailClip.DurationSec == 4,
+                "recorder records the trailing squelch boundary without modifying WAV duration");
         }
         finally
         {
@@ -1192,11 +1331,14 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',1,1,3,'VOICE',2,
             && !defaults.AnalyzeClips && !defaults.Transcribe && !defaults.Classify,
             "screening, triage, transcription and classification are opt-in");
         var original = new RobotConfig { SpeechEarlySkip = true, SpeechEarlySkipSeconds = 16, TriageMinSpeechRatio = 0.4,
-            AnalyzeClips = true, PreRollSeconds = 2, ConfirmationSeconds = 0.4, HangSeconds = 1.5 };
+            AnalyzeClips = true, PreRollSeconds = 2, ConfirmationSeconds = 0.4, HangSeconds = 1.5,
+            WhisperShortClipFillerPhrases = new[] { "custom filler" }, WhisperFillerMaxSeconds = 2.5 };
         var json = System.Text.Json.JsonSerializer.Serialize(original);
         var restored = System.Text.Json.JsonSerializer.Deserialize<RobotConfig>(json);
         Check(restored is { SpeechEarlySkip: true, SpeechEarlySkipSeconds: 16, TriageMinSpeechRatio: 0.4,
-            AnalyzeClips: true, PreRollSeconds: 2, ConfirmationSeconds: 0.4, HangSeconds: 1.5 }, "new settings round trip");
+            AnalyzeClips: true, PreRollSeconds: 2, ConfirmationSeconds: 0.4, HangSeconds: 1.5,
+            WhisperFillerMaxSeconds: 2.5 } && restored.WhisperShortClipFillerPhrases.SequenceEqual(new[] { "custom filler" }),
+            "new settings round trip");
     }
 
     private static void OllamaTimeoutChecks()
@@ -1227,6 +1369,9 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',1,1,3,'VOICE',2,
         form.CreateControl();
         var transcriptBox = (TextBox)form.Controls.Find("clipTranscript", true).Single();
         var summaryBox = (TextBox)form.Controls.Find("clipSummary", true).Single();
+        using var flaggedForm = new ClipDetailsForm(clip with { Transcript = "", RejectedTranscript = "*train noise*" });
+        Check(flaggedForm.Controls.Find("clipTranscript", true).Single().Text == "*train noise*",
+            "clip details show the rejected transcript for review");
         _ = transcriptBox.Handle;
         _ = summaryBox.Handle;
         Check(transcriptBox.Text == transcript && transcriptBox.ReadOnly && transcriptBox.Multiline && transcriptBox.ScrollBars == ScrollBars.Vertical,

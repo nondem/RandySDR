@@ -22,11 +22,12 @@ namespace RandySDR
     public sealed class RobotSettingsForm : Form
     {
         private readonly RobotController _robot;
-        private readonly TextBox _url = new(), _folder = new(), _whisperPrompt = new(), _extraPrompt = new();
+        private readonly TextBox _url = new(), _folder = new(), _whisperPrompt = new(), _extraPrompt = new(), _fillerPhrases = new();
         private readonly ComboBox _model = new(), _whisperModel = new(), _keepAlive = new();
         private readonly TextBox _language = new();
         private readonly NumericUpDown _temp = Num(2, 0, 2, 0.1m), _ctx = Num(0, 512, 131072, 512), _timeout = Num(0, 5, 600, 5);
         private readonly NumericUpDown _noSpeech = Num(2, 0, 1, 0.05m), _threads = Num(0, 0, 64, 1);
+        private readonly NumericUpDown _fillerMaxSeconds = Num(1, 0, 60, 0.5m);
         private readonly NumericUpDown _voiceDays = Num(0, 1, 3650, 1), _junkDays = Num(0, 1, 3650, 1);
         private readonly NumericUpDown _maxClip = Num(0, 10, 3600, 10), _minFree = Num(1, 0, 10000, 1), _earlySkip = Num(1, 1, 60, 0.5m);
         private readonly NumericUpDown _speechSkipSeconds = Num(0, 6, 120, 1);
@@ -157,8 +158,13 @@ namespace RandySDR
             _whisperModel.Items.AddRange(Enum.GetNames<GgmlType>().Cast<object>().ToArray());
             Row(g, "Model", _whisperModel, "Downloaded on first use to %AppData%\\RandySDR\\models. LargeV3Turbo is best on an RTX GPU; Base/Small are faster and smaller.");
             Row(g, "Language", _language, "ISO code such as en, es, de; leave blank for automatic detection.");
-            Row(g, "No-speech threshold", _noSpeech, "Whisper's decoder threshold; a separate 0.7 segment filter also applies.");
+            Row(g, "No-speech threshold", _noSpeech, "Applied by the decoder and to each returned segment.");
             Row(g, "CPU threads (0 = auto)", _threads);
+            _fillerPhrases.Multiline = true;
+            _fillerPhrases.Height = 90;
+            _fillerPhrases.ScrollBars = ScrollBars.Vertical;
+            Row(g, "Short-clip filler phrases", _fillerPhrases, "One exact phrase per line; repeated phrases are also flagged. Empty list disables phrase filtering.");
+            Row(g, "Filler maximum clip seconds", _fillerMaxSeconds, "Only clips at or below this duration use the phrase list.");
             _whisperPrompt.Multiline = true;
             _whisperPrompt.Height = 90;
             _whisperPrompt.ScrollBars = ScrollBars.Vertical;
@@ -597,6 +603,8 @@ namespace RandySDR
             _noSpeech.Value = Clamp(_noSpeech, (decimal)c.WhisperNoSpeechThreshold);
             _threads.Value = Clamp(_threads, c.WhisperThreads);
             _whisperPrompt.Text = c.WhisperPrompt;
+            _fillerPhrases.Lines = c.WhisperShortClipFillerPhrases;
+            _fillerMaxSeconds.Value = Clamp(_fillerMaxSeconds, (decimal)c.WhisperFillerMaxSeconds);
             _folder.Text = c.ClipFolder;
             _voiceDays.Value = Clamp(_voiceDays, c.VoiceRetentionDays);
             _junkDays.Value = Clamp(_junkDays, c.CarrierRetentionDays);
@@ -652,6 +660,9 @@ namespace RandySDR
             c.WhisperNoSpeechThreshold = (double)_noSpeech.Value;
             c.WhisperThreads = (int)_threads.Value;
             c.WhisperPrompt = _whisperPrompt.Text;
+            c.WhisperShortClipFillerPhrases = _fillerPhrases.Lines
+                .Select(line => line.Trim()).Where(line => line.Length > 0).ToArray();
+            c.WhisperFillerMaxSeconds = (double)_fillerMaxSeconds.Value;
             if (_folder.Text.Trim().Length > 0) c.ClipFolder = _folder.Text.Trim();
             c.VoiceRetentionDays = (int)_voiceDays.Value;
             c.CarrierRetentionDays = (int)_junkDays.Value;

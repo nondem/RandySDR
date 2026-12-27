@@ -40,7 +40,7 @@ namespace RandySDR
             {
                 Name = "clipTranscript", AccessibleName = "Full transcript",
                 Multiline = true, ReadOnly = true, MaxLength = 0, ScrollBars = ScrollBars.Vertical,
-                Dock = DockStyle.Fill, Text = clip.Transcript
+                Dock = DockStyle.Fill, Text = clip.RejectedTranscript ?? clip.Transcript
             };
             var close = new Button { Text = "Close", AutoSize = true, Anchor = AnchorStyles.Right, DialogResult = DialogResult.Cancel };
             layout.Controls.Add(metadata, 0, 0);
@@ -48,7 +48,8 @@ namespace RandySDR
             layout.Controls.Add(summary, 0, 2);
             layout.Controls.Add(new Label
             {
-                Text = string.IsNullOrWhiteSpace(clip.Transcript) ? "Transcript (not available)" : "Transcript",
+                Text = clip.RejectedTranscript != null ? "Flagged transcript (not accepted)" :
+                    string.IsNullOrWhiteSpace(clip.Transcript) ? "Transcript (not available)" : "Transcript",
                 AutoSize = true, Margin = new Padding(0, 8, 0, 0)
             }, 0, 3);
             layout.Controls.Add(transcript, 0, 4);

@@ -39,6 +39,12 @@ var c = new object();
 var d = new object();
 var order = new[] { a, b, c, d };
 var margin = new Padding(4);
+Check(PanelLayoutEngine.ClampSplitterDistance(900, 700, 6, 200, 300) == 394,
+    "Splitter distance must respect the second panel minimum.");
+Check(PanelLayoutEngine.ClampSplitterDistance(10, 700, 6, 200, 300) == 200,
+    "Splitter distance must respect the first panel minimum.");
+Check(PanelLayoutEngine.ClampSplitterDistance(280, 100, 6, 200, 300) == 0,
+    "Splitter clamping must handle a viewport smaller than its minima.");
 var items = new[]
 {
     new PanelLayoutItem<object>(a, 100, margin, false),

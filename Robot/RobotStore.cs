@@ -9,7 +9,9 @@ namespace RandySDR
         int Urgency, string Summary, double Confidence, bool Starred, bool Wrong, bool Deleted, string Status,
         // Additional analysis fields for traffic/pattern analysis
         double? RmsDb, double? SpeechRatio, double? ToneRatio, double? MeanFlatness,
-        DateTime? ClassifiedAt, long? LockoutId, string EndReason = "", string BandContext = "");
+        DateTime? ClassifiedAt, long? LockoutId, string EndReason = "", string BandContext = "",
+        SignalKind? SignalKind = null, string? DecodeSummary = null,
+        double? SquelchTailStartSec = null, string? RejectedTranscript = null);
 
     public sealed record AutoLockoutRow(long Id, long Key, double Hz, string Reason, DateTime CreatedUtc, DateTime ExpiresUtc, string Status);
 
@@ -76,7 +78,9 @@ WHERE Status='analyzed' AND Class='UNCERTAIN' AND Transcript='' AND Category='';
                 ("RmsDb", "REAL"), ("SpeechRatio", "REAL"), ("ToneRatio", "REAL"),
                 ("MeanFlatness", "REAL"), ("ClassifiedAt", "TEXT"), ("LockoutId", "INTEGER"),
                 ("EndReason", "TEXT NOT NULL DEFAULT ''"), ("BandContext", "TEXT NOT NULL DEFAULT ''"),
-                ("AiAttempts", "INTEGER NOT NULL DEFAULT 0"), ("AiRetryUtc", "TEXT")
+                ("AiAttempts", "INTEGER NOT NULL DEFAULT 0"), ("AiRetryUtc", "TEXT"),
+                ("SignalKind", "TEXT"), ("DecodeSummary", "TEXT"),
+                ("SquelchTailStartSec", "REAL"), ("RejectedTranscript", "TEXT")
             })
             {
                 if (columns.Contains(name)) continue;
@@ -117,8 +121,8 @@ WHERE Status='analyzed' AND Class='UNCERTAIN' AND Transcript='' AND Category='';
         {
             lock (_gate)
             {
-                Exec(@"INSERT INTO Clips(Path,StartUtc,Hz,Mode,LockId,Key,DurationSec,Class,SpeechSec,Deleted,Status,RmsDb,SpeechRatio,ToneRatio,MeanFlatness,ClassifiedAt,LockoutId,EndReason,BandContext)
-VALUES($p,$s,$hz,$m,$l,$k,$d,$c,$sp,$del,$st,$rms,$sr,$tr,$mf,$ca,$lo,$end,$band)",
+                Exec(@"INSERT INTO Clips(Path,StartUtc,Hz,Mode,LockId,Key,DurationSec,Class,SpeechSec,Deleted,Status,RmsDb,SpeechRatio,ToneRatio,MeanFlatness,ClassifiedAt,LockoutId,EndReason,BandContext,SignalKind,DecodeSummary,SquelchTailStartSec)
+VALUES($p,$s,$hz,$m,$l,$k,$d,$c,$sp,$del,$st,$rms,$sr,$tr,$mf,$ca,$lo,$end,$band,$kind,$decode,$tail)",
                     ("$p", c.Path), ("$s", Iso(c.StartUtc)), ("$hz", c.Info.Hz), ("$m", c.Info.Mode), ("$l", c.Info.LockId), ("$k", key),
                     ("$d", c.DurationSec), ("$c", m?.Class.ToString().ToUpperInvariant() ?? (c.Deleted ? "SHORT" : "UNCERTAIN")), ("$sp", m?.SpeechSec ?? 0),
                     ("$del", c.Deleted ? 1 : 0),
@@ -129,7 +133,8 @@ VALUES($p,$s,$hz,$m,$l,$k,$d,$c,$sp,$del,$st,$rms,$sr,$tr,$mf,$ca,$lo,$end,$band
                         _ => "analyzed"
                     }),
                     ("$rms", m?.RmsDb), ("$sr", m?.SpeechRatio), ("$tr", m?.ToneRatio), ("$mf", m?.MeanFlatness),
-                    ("$ca", null), ("$lo", null), ("$end", c.EndReason), ("$band", BandChannelLookup.Format(c.Info.Hz)));
+                    ("$ca", null), ("$lo", null), ("$end", c.EndReason), ("$band", BandChannelLookup.Format(c.Info.Hz)),
+                    ("$kind", c.SignalKind?.ToString()), ("$decode", c.DecodeSummary), ("$tail", c.SquelchTailStartSec));
                 using var cmd = _db.CreateCommand();
                 cmd.CommandText = "SELECT last_insert_rowid()";
                 return (long)(cmd.ExecuteScalar() ?? 0L);
@@ -137,8 +142,23 @@ VALUES($p,$s,$hz,$m,$l,$k,$d,$c,$sp,$del,$st,$rms,$sr,$tr,$mf,$ca,$lo,$end,$band
         }
 
         public void SetTranscript(long id, string text) =>
-            Exec(@"UPDATE Clips SET Transcript=$t, Status='transcribed', Category='', Urgency=0,
+            Exec(@"UPDATE Clips SET Class=CASE WHEN RejectedTranscript IS NOT NULL AND Class='NOISE' AND Wrong=0 THEN 'UNCERTAIN' ELSE Class END,
+Transcript=$t, RejectedTranscript=NULL, Status='transcribed', Category='', Urgency=0,
 Summary='', Confidence=0, ClassifiedAt=NULL WHERE Id=$i AND Deleted=0", ("$t", text), ("$i", id));
+
+        public bool SetRejectedTranscript(long id, string text)
+        {
+            lock (_gate)
+            {
+                using var cmd = _db.CreateCommand();
+                cmd.CommandText = @"UPDATE Clips SET Class='NOISE', Transcript='', RejectedTranscript=$t, Status='transcript-junk',
+Category='', Urgency=0, Summary='', Confidence=0, ClassifiedAt=NULL
+WHERE Id=$i AND Deleted=0 AND Wrong=0 AND Starred=0 AND Transcript=''";
+                cmd.Parameters.AddWithValue("$t", text);
+                cmd.Parameters.AddWithValue("$i", id);
+                return cmd.ExecuteNonQuery() != 0;
+            }
+        }
 
         public void SetClassification(long id, string category, int urgency, string summary, double confidence) =>
             Exec("UPDATE Clips SET Category=$c, Urgency=$u, Summary=$s, Confidence=$f, Status='classified', ClassifiedAt=$ca WHERE Id=$i AND Deleted=0",
@@ -192,6 +212,9 @@ Summary='', Confidence=0, ClassifiedAt=NULL WHERE Id=$i AND Deleted=0", ("$t", t
             Query("SELECT AVG(DurationSec) FROM Clips WHERE Deleted=0 AND StartUtc>=$t", r => r.IsDBNull(0) ? (double?)null : r.GetDouble(0), ("$t", Iso(sinceUtc))).First();
 
         public void SetStatus(long id, string status) => Exec("UPDATE Clips SET Status=$s WHERE Id=$i AND Deleted=0", ("$s", status), ("$i", id));
+        public void SetDecodeMetadata(long id, SignalKind? kind, string? summary) =>
+            Exec("UPDATE Clips SET SignalKind=$k, DecodeSummary=$d WHERE Id=$i AND Deleted=0",
+                ("$k", kind?.ToString()), ("$d", summary), ("$i", id));
         public void QueueAi(long id) =>
             Exec("UPDATE Clips SET Status='ai-queued', AiAttempts=0, AiRetryUtc=NULL WHERE Id=$i AND Deleted=0", ("$i", id));
 
@@ -199,7 +222,7 @@ Summary='', Confidence=0, ClassifiedAt=NULL WHERE Id=$i AND Deleted=0", ("$t", t
             Query($"SELECT {ClipCols},AiAttempts FROM Clips WHERE Deleted=0 AND "
                 + "(Status IN ('ai-queued','ai-queue-full') OR (Status IN ('ai-failed','audio-unavailable') "
                 + "AND (AiRetryUtc IS NULL OR AiRetryUtc<=$t))) ORDER BY Id LIMIT 1",
-                r => (MapClip(r), r.GetInt32(27)), ("$t", Iso(nowUtc)))
+                r => (MapClip(r), r.GetInt32(31)), ("$t", Iso(nowUtc)))
                 .Select(x => ((ClipRow Clip, int Attempts)?)x).FirstOrDefault();
 
         public int PendingAiCount() =>
@@ -217,7 +240,7 @@ Summary='', Confidence=0, ClassifiedAt=NULL WHERE Id=$i AND Deleted=0", ("$t", t
         public void SetWrong(long id, bool wrong) => Exec("UPDATE Clips SET Wrong=$v WHERE Id=$i", ("$v", wrong ? 1 : 0), ("$i", id));
         public void MarkDeleted(long id) => Exec("UPDATE Clips SET Deleted=1 WHERE Id=$i", ("$i", id));
 
-        private const string ClipCols = "Id,Path,StartUtc,Hz,Mode,LockId,Key,DurationSec,Class,SpeechSec,Transcript,Category,Urgency,Summary,Confidence,Starred,Wrong,Deleted,Status,RmsDb,SpeechRatio,ToneRatio,MeanFlatness,ClassifiedAt,LockoutId,EndReason,BandContext";
+        private const string ClipCols = "Id,Path,StartUtc,Hz,Mode,LockId,Key,DurationSec,Class,SpeechSec,Transcript,Category,Urgency,Summary,Confidence,Starred,Wrong,Deleted,Status,RmsDb,SpeechRatio,ToneRatio,MeanFlatness,ClassifiedAt,LockoutId,EndReason,BandContext,SignalKind,DecodeSummary,SquelchTailStartSec,RejectedTranscript";
 
         private static ClipRow MapClip(SqliteDataReader r) => new(
             r.GetInt64(0), r.GetString(1), DateTime.Parse(r.GetString(2), null, System.Globalization.DateTimeStyles.RoundtripKind),
@@ -230,7 +253,10 @@ Summary='', Confidence=0, ClassifiedAt=NULL WHERE Id=$i AND Deleted=0", ("$t", t
             r.IsDBNull(22) ? (double?)null : r.GetDouble(22),
             r.IsDBNull(23) ? (DateTime?)null : DateTime.Parse(r.GetString(23), null, System.Globalization.DateTimeStyles.RoundtripKind),
             r.IsDBNull(24) ? (long?)null : r.GetInt64(24), r.GetString(25),
-            r.IsDBNull(26) || string.IsNullOrWhiteSpace(r.GetString(26)) ? BandChannelLookup.Format(r.GetDouble(3)) : r.GetString(26));
+            r.IsDBNull(26) || string.IsNullOrWhiteSpace(r.GetString(26)) ? BandChannelLookup.Format(r.GetDouble(3)) : r.GetString(26),
+            r.IsDBNull(27) ? null : Enum.Parse<SignalKind>(r.GetString(27)),
+            r.IsDBNull(28) ? null : r.GetString(28),
+            r.IsDBNull(29) ? null : r.GetDouble(29), r.IsDBNull(30) ? null : r.GetString(30));
 
         public List<ClipRow> RecentClips(int n) =>
             Query($"SELECT {ClipCols} FROM Clips WHERE Deleted=0 ORDER BY Id DESC LIMIT $n", MapClip, ("$n", n));
@@ -247,6 +273,8 @@ Summary='', Confidence=0, ClassifiedAt=NULL WHERE Id=$i AND Deleted=0", ("$t", t
         public List<ClipHistoryEntry> History(long key, DateTime sinceUtc) =>
             Query(@"SELECT StartUtc,CASE
 WHEN Wrong=0 AND Transcript<>'' THEN 'VOICE'
+WHEN SignalKind IN ('DigitalVoice','DataBurst') THEN 'UNCERTAIN'
+WHEN Status='transcript-junk' THEN 'UNCERTAIN'
 WHEN Status IN ('ai-queued','ai-queue-full','ai-failed','audio-unavailable') THEN 'UNCERTAIN'
 ELSE Class END,DurationSec,LockId FROM Clips WHERE Key=$k AND StartUtc>=$t AND Status<>'short'
 AND (EndReason NOT LIKE 'screened-%' OR Wrong=1 OR Starred=1 OR Transcript<>'')",
@@ -314,7 +342,8 @@ AND (EndReason NOT LIKE 'screened-%' OR Wrong=1 OR Starred=1 OR Transcript<>'')"
             var rows = Query($"SELECT {ClipCols} FROM Clips WHERE Deleted=0 AND Starred=0 AND StartUtc<$t", MapClip, ("$t", Iso(nowUtc.AddDays(-Math.Min(voiceDays, junkDays)))));
             foreach (var c in rows)
             {
-                bool needsVoiceRetention = c.Class is "VOICE" or "UNCERTAIN"
+                bool needsVoiceRetention = c.Class is "VOICE" or "UNCERTAIN" || c.Status == "transcript-junk"
+                    || c.SignalKind is SignalKind.DigitalVoice or SignalKind.DataBurst
                     || (!c.Wrong && c.Transcript.Length > 0)
                     || c.Status is "ai-queued" or "ai-queue-full" or "ai-failed" or "audio-unavailable";
                 int days = needsVoiceRetention ? voiceDays : junkDays;

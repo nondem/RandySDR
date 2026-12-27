@@ -6,9 +6,12 @@ namespace RandySDR
 {
     public sealed record ClipInfo(long LockId, double Hz, string Mode, double StrengthDb, double? ScanStepHz = null);
 
+    public enum SignalKind { Unknown, AnalogVoice, DigitalVoice, DataBurst, CarrierSpur }
+
     public sealed record ClipResult(
         ClipInfo Info, string Path, DateTime StartUtc, double DurationSec, double OpenSec,
-        string EndReason, bool Deleted);
+        string EndReason, bool Deleted, SignalKind? SignalKind = null, string? DecodeSummary = null,
+        double? SquelchTailStartSec = null);
 
     public sealed class ClipRecorder : IDisposable
     {
@@ -41,6 +44,7 @@ namespace RandySDR
         private ClipInfo? _info;
         private DateTime _segStart;
         private long _openSamples;
+        private long _lastOpenEndSample;
         private volatile bool _segmentOpen;
         private SpeechSkipDetector? _speechDetector;
         private SpeechSkipDetector? _closedSquelchDetector;
@@ -401,6 +405,7 @@ namespace RandySDR
             _writer = new WavClipWriter(Path.Combine(dir, name), SampleRate);
             LastError = null;
             _openSamples = 0;
+            _lastOpenEndSample = 0;
             _segmentOpen = true;
         }
 
@@ -451,7 +456,11 @@ namespace RandySDR
                 int count = (int)Math.Min(data.Length - offset, limit - _writer!.SampleCount);
                 if (count <= 0) count = data.Length - offset;
                 _writer.Write(offset == 0 && count == data.Length ? data : data[offset..(offset + count)]);
-                if (squelchOpen) _openSamples += count;
+                if (squelchOpen)
+                {
+                    _openSamples += count;
+                    _lastOpenEndSample = _writer.SampleCount;
+                }
                 offset += count;
                 if (_writer.SampleCount >= limit)
                 {
@@ -492,7 +501,10 @@ namespace RandySDR
                 try { File.Delete(path); } catch { }
             }
 
-            ClipCompleted?.Invoke(new ClipResult(_info, path, _segStart, dur, _openSamples / (double)SampleRate, reason, deleted));
+            double? tailStart = _lastOpenEndSample > 0 && _lastOpenEndSample < samples
+                ? _lastOpenEndSample / (double)SampleRate : null;
+            ClipCompleted?.Invoke(new ClipResult(_info, path, _segStart, dur, _openSamples / (double)SampleRate,
+                reason, deleted, SquelchTailStartSec: tailStart));
         }
 
         private bool DiskOk(out string? why)
