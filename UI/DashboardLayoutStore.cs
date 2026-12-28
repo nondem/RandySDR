@@ -60,5 +60,6 @@ namespace RandySDR
         public int Version { get; set; } = 2;
         public int ScanSplitterDistance { get; set; }
         public int ManualSplitterDistance { get; set; }
+        public string[] HiddenRecentClipColumns { get; set; } = Array.Empty<string>();
     }
 }

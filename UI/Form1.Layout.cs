@@ -253,6 +253,7 @@ namespace RandySDR
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             }
+            ApplyRobotColumnVisibility();
 
             groupBox6.Dock = DockStyle.Fill;
             _workspace.Panel1.Controls.Add(groupBox6);

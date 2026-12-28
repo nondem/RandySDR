@@ -1288,6 +1288,61 @@ internal static class Program
                     && row.SubItems[11].Text.Contains("WAV saved", StringComparison.Ordinal)
                     && !row.SubItems[11].Text.Contains("NotConfigured", StringComparison.Ordinal),
                     "recent clips describe an un-decoded WAV without exposing NotConfigured as a clip state");
+
+                var columnsMenu = (ContextMenuStrip)typeof(Form1)
+                    .GetField("_robotClipColumnsMenu", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+                var columnItems = columnsMenu.Items.OfType<ToolStripMenuItem>().Take(list.Columns.Count).ToArray();
+                Check(form.Controls.Find("recentClipColumns", true).Length == 1
+                    && columnItems.Length == list.Columns.Count && columnItems.All(item => item.Checked),
+                    "recent clips offer a checked visibility control for every column");
+                list.Columns[9].Width = 193;
+                foreach (var item in columnItems) item.PerformClick();
+                Check(list.Columns.Cast<ColumnHeader>().All(column => column.Width == 0)
+                    && columnItems.All(item => !item.Checked) && list.Items.Count == 1,
+                    "every recent clip column can be hidden without removing rows");
+                var resize = new ColumnWidthChangingEventArgs(0, 100);
+                typeof(ListView).GetMethod("OnColumnWidthChanging", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(list, new object[] { resize });
+                Check(resize.Cancel && resize.NewWidth == 0, "hidden columns cannot be exposed by dragging headers");
+                columnsMenu.Items.OfType<ToolStripMenuItem>().Single(item => item.Text == "Show all").PerformClick();
+                Check(columnItems.All(item => item.Checked) && list.Columns[0].Width == 55
+                    && list.Columns[8].Width == 165 && list.Columns[9].Width == 193
+                    && list.Items[0].SubItems[8].Text == "CB 19 • Truckers",
+                    "show all restores column widths and band labels");
+                list.Items[0].Checked = true;
+                columnItems[0].PerformClick();
+                columnItems[8].PerformClick();
+                columnItems[9].PerformClick();
+                typeof(Form1).GetMethod("RefreshRobotLists", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(form, null);
+                using var savedLayout = System.Text.Json.JsonDocument.Parse(
+                    File.ReadAllText(Path.Combine(dir, "dashboard-layout.json")));
+                Check(list.Columns[0].Width == 0 && list.Columns[8].Width == 0 && list.Columns[9].Width == 0
+                    && list.Items[0].Checked
+                    && list.Items[0].SubItems[9].Text == row.SubItems[9].Text
+                    && savedLayout.RootElement.GetProperty("HiddenRecentClipColumns").EnumerateArray()
+                        .Select(value => value.GetString()).OrderBy(x => x)
+                        .SequenceEqual(new[] { "band", "mark", "transcript" }),
+                    "hidden columns and marks survive clip refresh and visibility is saved with the layout");
+                using var reopened = (Form1)constructor.Invoke(new object[] { dir });
+                var reopenedRobot = (RobotController)typeof(Form1)
+                    .GetField("_robot", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(reopened)!;
+                try
+                {
+                    var reopenedList = (ListView)typeof(Form1)
+                        .GetField("_lstRobotClips", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(reopened)!;
+                    var reopenedMenu = (ContextMenuStrip)typeof(Form1)
+                        .GetField("_robotClipColumnsMenu", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(reopened)!;
+                    var reopenedItems = reopenedMenu.Items.OfType<ToolStripMenuItem>().Take(reopenedList.Columns.Count).ToArray();
+                    Check(reopenedList.Columns[0].Width == 0 && reopenedList.Columns[8].Width == 0
+                        && reopenedList.Columns[9].Width == 0 && !reopenedItems[0].Checked
+                        && !reopenedItems[8].Checked && !reopenedItems[9].Checked
+                        && reopenedList.Columns[1].Width > 0,
+                        "saved column visibility is restored when the application reopens");
+                    reopenedItems[9].PerformClick();
+                    Check(reopenedList.Columns[9].Width == 240 && reopenedItems[9].Checked,
+                        "a hidden column can be restored after reopening");
+                }
+                finally { reopenedRobot.Dispose(); }
             }
             finally { robot.Dispose(); }
         }

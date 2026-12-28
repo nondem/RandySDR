@@ -18,6 +18,10 @@ namespace RandySDR
         private TextBox _inspectorDetails = null!, _inspectorDiagnostics = null!, _inspectorDecode = null!;
         private readonly HashSet<long> _markedClips = new();
         private readonly HashSet<long> _junkClips = new();
+        private readonly HashSet<string> _hiddenRobotClipColumns = new(StringComparer.Ordinal);
+        private int[] _robotClipColumnWidths = Array.Empty<int>();
+        private ContextMenuStrip _robotClipColumnsMenu = null!;
+        private bool _changingRobotClipColumns;
         private bool _refreshingRobotLists;
         private Func<string, bool> _confirmClipDeletion = null!;
         private Action _updateClipActions = null!;
@@ -73,9 +77,40 @@ namespace RandySDR
             };
 
             _lstRobotClips = NewRobotList(true, "Mark", 55, "Time", 80, "MHz", 90, "Class", 80, "Sec", 50, "Status", 120, "Category", 100, "Urgency", 70, "Band / Use", 165, "Transcript", 240, "Signal kind", 110, "Digital decode", 220);
+            string[] columnKeys = { "mark", "time", "frequency", "class", "duration", "status", "category",
+                "urgency", "band", "transcript", "signalKind", "digitalDecode" };
+            _robotClipColumnWidths = new int[_lstRobotClips.Columns.Count];
+            _robotClipColumnsMenu = new ContextMenuStrip { Name = "recentClipColumnsMenu" };
+            for (int i = 0; i < _lstRobotClips.Columns.Count; i++)
+            {
+                var column = _lstRobotClips.Columns[i];
+                column.Name = columnKeys[i];
+                _robotClipColumnWidths[i] = column.Width;
+                var menuItem = new ToolStripMenuItem(column.Text) { Name = column.Name, Checked = true };
+                menuItem.Click += (_, _) => SetRobotColumnVisible(column, !menuItem.Checked);
+                _robotClipColumnsMenu.Items.Add(menuItem);
+            }
+            _robotClipColumnsMenu.Items.Add(new ToolStripSeparator());
+            _robotClipColumnsMenu.Items.Add("Show all", null, (_, _) =>
+            {
+                _hiddenRobotClipColumns.Clear();
+                ApplyRobotColumnWidths();
+                SaveRobotColumnVisibility();
+            });
             _lstRobotClips.ShowItemToolTips = true;
+            _lstRobotClips.ColumnWidthChanging += (_, e) =>
+            {
+                if (!_changingRobotClipColumns && _lstRobotClips.Columns[e.ColumnIndex].Name is string key
+                    && _hiddenRobotClipColumns.Contains(key))
+                {
+                    e.Cancel = true;
+                    e.NewWidth = 0;
+                }
+            };
             _lstRobotClips.ColumnWidthChanged += (_, e) =>
             {
+                if (!_changingRobotClipColumns && _lstRobotClips.Columns[e.ColumnIndex].Width > 0)
+                    _robotClipColumnWidths[e.ColumnIndex] = _lstRobotClips.Columns[e.ColumnIndex].Width;
                 if (e.ColumnIndex == RobotBandColumn) UpdateRobotBandLabels();
             };
             _lstRobotClips.FontChanged += (_, _) => UpdateRobotBandLabels();
@@ -115,6 +150,10 @@ namespace RandySDR
             clipsSection.Controls.RemoveAt(0);
             var clipHeader = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty };
             var btnDetails = new Button { Text = "View details", AutoSize = true, Enabled = false };
+            var btnColumns = new Button { Name = "recentClipColumns", Text = "Columns...", AutoSize = true,
+                AccessibleName = "Choose recent clip columns" };
+            btnColumns.Click += (_, _) => _robotClipColumnsMenu.Show(btnColumns, new Point(0, btnColumns.Height));
+            btnColumns.Disposed += (_, _) => _robotClipColumnsMenu.Dispose();
             var btnInspector = new Button { Name = "toggleInspector", Text = "Inspector ▸", AutoSize = true,
                 AccessibleName = "Toggle clip inspector" };
             btnInspector.Click += (_, _) =>
@@ -129,6 +168,7 @@ namespace RandySDR
             };
             clipHeader.Controls.Add(btnDetails);
             clipHeader.Controls.Add(btnInspector);
+            clipHeader.Controls.Add(btnColumns);
             clipsSection.Controls.Add(clipHeader, 0, 0);
             var lockSection = ListSection("Suggestions / automatic lockouts", _lstRobotLockouts, btnAccept, btnRestore);
             var tabs = new TabControl { Dock = DockStyle.Fill, Name = "tabsRobot" };
@@ -463,6 +503,44 @@ namespace RandySDR
             }
             using var dlg = new RobotSettingsForm(_robot);
             dlg.ShowDialog(this);
+        }
+
+        private void ApplyRobotColumnVisibility()
+        {
+            _hiddenRobotClipColumns.Clear();
+            _hiddenRobotClipColumns.UnionWith(_presetLayout.HiddenRecentClipColumns ?? Array.Empty<string>());
+            ApplyRobotColumnWidths();
+        }
+
+        private void SetRobotColumnVisible(ColumnHeader column, bool visible)
+        {
+            string key = column.Name ?? throw new InvalidOperationException("Recent clip column has no name.");
+            if (visible) _hiddenRobotClipColumns.Remove(key);
+            else _hiddenRobotClipColumns.Add(key);
+            ApplyRobotColumnWidths();
+            SaveRobotColumnVisibility();
+        }
+
+        private void ApplyRobotColumnWidths()
+        {
+            _changingRobotClipColumns = true;
+            try
+            {
+                for (int i = 0; i < _lstRobotClips.Columns.Count; i++)
+                {
+                    var column = _lstRobotClips.Columns[i];
+                    bool visible = column.Name is not string key || !_hiddenRobotClipColumns.Contains(key);
+                    column.Width = visible ? _robotClipColumnWidths[i] : 0;
+                    ((ToolStripMenuItem)_robotClipColumnsMenu.Items[i]).Checked = visible;
+                }
+            }
+            finally { _changingRobotClipColumns = false; }
+        }
+
+        private void SaveRobotColumnVisibility()
+        {
+            _presetLayout.HiddenRecentClipColumns = _hiddenRobotClipColumns.ToArray();
+            SavePresetLayout();
         }
 
         private static ListView NewRobotList(bool multi, params object[] cols)
