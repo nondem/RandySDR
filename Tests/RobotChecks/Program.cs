@@ -1,11 +1,35 @@
 using RandySDR;
 using Microsoft.Data.Sqlite;
+using NAudio.Wave;
 using System.Reflection;
 
 internal static class Program
 {
     private static int _failures;
     private const int Sr = ClipRecorder.SampleRate;
+
+    private sealed class FixedDigitalDecoder(bool enabled, DigitalDecodeResult? result) : IDigitalDecoder
+    {
+        public bool IsEnabled { get; } = enabled;
+        private int _calls;
+        private DigitalDecodeContext? _context;
+        public int Calls => Volatile.Read(ref _calls);
+        public DigitalDecodeContext? Context => Volatile.Read(ref _context);
+
+        public Task<DigitalDecodeResult?> DecodeAsync(string wavPath, SignalKind signalKind,
+            DigitalDecodeContext context, CancellationToken cancellationToken)
+        {
+            Volatile.Write(ref _context, context);
+            return DecodeAsync(wavPath, cancellationToken);
+        }
+
+        public Task<DigitalDecodeResult?> DecodeAsync(string wavPath, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Interlocked.Increment(ref _calls);
+            return Task.FromResult(result);
+        }
+    }
 
     private static void Check(bool ok, string name)
     {
@@ -60,9 +84,55 @@ internal static class Program
     }
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "--robot-checks-decoder-sleep")
+        {
+            File.WriteAllText(args[1] + ".started", Environment.ProcessId.ToString());
+            Thread.Sleep(TimeSpan.FromSeconds(15));
+            File.WriteAllText(args[1] + ".completed", "finished");
+            return 0;
+        }
+        if (args.Length >= 2 && args[0] == "--robot-checks-decoder-fail")
+        {
+            for (int i = 0; i < 30; i++) Console.WriteLine($"diagnostic-line-{i}");
+            Console.WriteLine("token=output-secret");
+            Console.WriteLine("Authorization: Bearer bearer-secret");
+            Console.Error.WriteLine("password=stderr-secret");
+            Console.Error.WriteLine(new string('\u00e9', 1500));
+            return 7;
+        }
+        if (args.Length == 2 && args[0] == "--robot-checks-decoder-sox")
+        {
+            using var reader = new WaveFileReader(args[1]);
+            Console.Error.WriteLine($"sox: not found; input {reader.WaveFormat.SampleRate} Hz {reader.WaveFormat.Channels} channel(s)");
+            return 1;
+        }
+        if (args.Length == 2 && args[0] == "--robot-checks-decoder-empty") return 0;
+        if (args.Length == 2 && args[0] == "--robot-checks-decoder-encrypted")
+        {
+            Console.WriteLine("{\"Protocol\":\"DMR\",\"IsEncrypted\":true,\"Summary\":\"Encrypted\"}");
+            return 0;
+        }
+        if (args.Length == 2 && args[0] == "--robot-checks-decoder-crc")
+        {
+            Console.Error.WriteLine("Sync: +DMR | Color Code=07 | CRC ERR\nNo sync detected");
+            return 0;
+        }
+        if (args.Length == 6 && args[0] == "--robot-checks-decoder-dsd")
+        {
+            byte[] output = System.Text.Encoding.UTF8.GetBytes(
+                "\u001b[32m\u250c\u2500\u2500\u2500\u2510\u001b[0m\n\u2502 Build info: DSD-FME \u2502\n+---+---+\n" +
+                string.Concat(Enumerable.Repeat("\u2003\n\n", 25)) +
+                "\u2502 Sync: +DMR Color Code=07 \u2502\nAudio header error check\n");
+            Console.OpenStandardError().Write(output);
+            return args[2] == "-o" && args[3] == "null" && args[4] == "-s"
+                && args[5] is "48000" or "96000" ? 0 : 1;
+        }
+
         AnalyzerChecks();
+        SignalClassifierChecks();
+        DigitalDecoderChecks();
         LoggerRotationChecks();
         PolicyChecks();
         BandStepCaptureChecks();
@@ -243,6 +313,12 @@ internal static class Program
                 Record(110, briefSpeech);
                 Check(WaitFor(110, "transcribed") is { Class: "UNCERTAIN", SpeechSec: < 0.3, Transcript: "brief speech", Status: "transcribed" },
                     "inconclusive clip with less than 0.3 seconds of detected speech reaches transcription");
+
+                responses.Enqueue(() => Task.FromResult("I'm sorry."));
+                Record(119, SpeechLike(2));
+                Check(WaitFor(119, "transcript-junk") is
+                    { Class: "NOISE", Transcript: "", RejectedTranscript: "I'm sorry.", Status: "transcript-junk" },
+                    "short apology hallucination is retained as rejected text and marked noise");
 
                 config.Transcribe = false;
                 Record(106, Tone(1000, 3));
@@ -467,6 +543,570 @@ internal static class Program
         Check(strict.Class == ClipClass.Uncertain, "configured speech duration changes triage");
     }
 
+    private static void SignalClassifierChecks()
+    {
+        var voice = SignalClassifier.Classify(SpeechLike(3), Sr);
+        Check(voice.Kind == SignalKind.AnalogVoice && voice.ShouldTranscribe,
+            "analog voice is classified and kept for Whisper");
+
+        var burst = new float[Sr * 3];
+        int periodSamples = Sr / 5;
+        int burstSamples = Sr / 12;
+        for (int i = 0; i < burst.Length; i++)
+            if (i % periodSamples < burstSamples)
+                burst[i] = (float)(0.5 * Math.Sin(2 * Math.PI * 1200 * i / Sr));
+        var burstResult = SignalClassifier.Classify(burst, Sr);
+        Check(burstResult.Kind == SignalKind.DataBurst && !burstResult.ShouldTranscribe
+            && burstResult.EnvelopePeriodicity >= 0.78,
+            "periodic burst is classified as data and skipped by the Whisper gate");
+
+        var tone = SignalClassifier.Classify(Tone(1000, 3), Sr);
+        Check(tone.Kind == SignalKind.CarrierSpur && !tone.ShouldTranscribe,
+            "constant tone is classified as a carrier spur and skipped");
+        var paddedTone = new float[Sr * 5];
+        Tone(1000, 3).CopyTo(paddedTone, Sr);
+        Check(SignalClassifier.Classify(paddedTone, Sr).Kind == SignalKind.CarrierSpur,
+            "leading and trailing silence do not hide a carrier classification");
+
+        string directory = Path.Combine(Path.GetTempPath(), "RandySDR-signal-gate-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string path = Path.Combine(directory, "tone.wav");
+            using (var writer = new WavClipWriter(path, Sr)) writer.Write(Tone(1000, 3));
+            var store = new RobotStore(Path.Combine(directory, "robot.db"));
+            using (var controller = new RobotController(
+                new RobotConfig { ClipFolder = directory, Transcribe = true }, store, () => 25_000))
+            {
+                var clip = new ClipResult(new ClipInfo(1, 150_000_000, "NFM", 10), path,
+                    DateTime.UtcNow, 3, 3, "released", false);
+                typeof(RobotController).GetMethod("ProcessClip", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(controller, new object[] { clip });
+                var row = store.RecentClips(1).Single();
+                Check(row is { SignalKind: SignalKind.CarrierSpur, Status: "transcription-skipped",
+                        ClassifierSignalKind: SignalKind.CarrierSpur, SignalClassifierConfidence: not null,
+                        DecodeSummary: "Suspected carrier spur (skipped Whisper)" }
+                    && store.PendingAiCount() == 0 && File.Exists(path),
+                    "non-voice pre-gate persists its reason and keeps the WAV without queueing Whisper");
+            }
+        }
+        finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
+
+    private static void DigitalDecoderChecks()
+    {
+        Check(new[] { SignalKind.DigitalVoice, SignalKind.DataBurst, SignalKind.CarrierSpur }
+                .All(kind => !WhisperTranscriber.ShouldTranscribe(kind))
+            && WhisperTranscriber.ShouldTranscribe(SignalKind.AnalogVoice)
+            && WhisperTranscriber.ShouldTranscribe(SignalKind.Unknown),
+            "only analog/unknown kinds are eligible to reach Whisper");
+
+        var dmr = SidecarDecoderClient.ParseDsdFmeOutput(
+            "Sync: +DMR MS/DM MODE/MONO | Color Code=07 | VC*\r\nSLOT 1 TGT=5000 SRC=123456 Group Encrypted Kirisun Call");
+        var p25 = SidecarDecoderClient.ParseDsdFmeOutput(
+            "Sync: +P25p1 NAC=0x293\r\nSLOT=2 Group [3031] Encrypted Circuit");
+        var noSync = SidecarDecoderClient.ParseDsdFmeOutput("No frame sync detected.");
+        Check(dmr is { Protocol: DigitalProtocol.DMR, ColorCodeOrNac: "07", Slot: 1,
+                TalkgroupOrId: "5000", IsEncrypted: true, Quality: DigitalDecodeQuality.Decoded }
+            && p25 is { Protocol: DigitalProtocol.P25, ColorCodeOrNac: "0x293", Slot: 2,
+                TalkgroupOrId: "3031", IsEncrypted: true, Quality: DigitalDecodeQuality.Decoded }
+            && noSync.Quality == DigitalDecodeQuality.NoDecode,
+            "DSD-FME parser extracts DMR/P25 identifiers, slots, encryption and no-sync status");
+        var crcFailed = SidecarDecoderClient.ParseDsdFmeOutput(
+            "DSD-FME DMR\nSync: +DMR | Color Code=07 | CRC ERR\nNo sync detected");
+        var mixedCrc = SidecarDecoderClient.ParseDsdFmeOutput(
+            "Sync: +DMR | TG=999 | Color Code=07 | Encrypted | CRC ERR\nDMR TG=123 CRC OK");
+        var onlySync = SidecarDecoderClient.ParseDsdFmeOutput("Sync: +DMR\nNo sync detected");
+        var bannerNoSync = SidecarDecoderClient.ParseDsdFmeOutput("DSD-FME DMR mode\nNo sync detected");
+        Check(crcFailed.Quality == DigitalDecodeQuality.PartialSync
+            && crcFailed.Summary.Contains("CRC", StringComparison.OrdinalIgnoreCase)
+            && mixedCrc is { Quality: DigitalDecodeQuality.Decoded, TalkgroupOrId: "123",
+                ColorCodeOrNac: null, IsEncrypted: false }
+            && mixedCrc.Summary.Contains("CRC", StringComparison.OrdinalIgnoreCase)
+            && onlySync.Quality == DigitalDecodeQuality.PartialSync
+            && bannerNoSync.Quality == DigitalDecodeQuality.NoDecode,
+            "CRC-failed or sync-only DSD-FME output is not treated as a decoded frame");
+        var multimon = SidecarDecoderClient.ParseMultimonNgOutput(
+            "{\"demodulator\":\"POCSAG1200\",\"capcode\":12345,\"message\":\"test page\"}\n" +
+            "FLEX: capcode=9876 alpha: dispatch");
+        var multimonText = SidecarDecoderClient.ParseMultimonNgOutput("DTMF: 1234");
+        string multimonArguments = SidecarDecoderClient.GetPresetArguments(SidecarProfile.MultimonNg);
+        Check(multimon is { Protocol: DigitalProtocol.POCSAG, TalkgroupOrId: "12345" }
+            && multimon.Summary.Contains("test page", StringComparison.Ordinal)
+            && multimonText.Protocol == DigitalProtocol.DTMF
+            && multimonArguments.Contains("-t wav", StringComparison.Ordinal)
+            && multimonArguments.Contains("POCSAG512", StringComparison.Ordinal)
+            && multimonArguments.Contains("FLEX", StringComparison.Ordinal)
+            && multimonArguments.Contains("AFSK1200", StringComparison.Ordinal)
+            && multimonArguments.Contains("DTMF", StringComparison.Ordinal)
+            && multimonArguments.Contains("{clipPath}", StringComparison.Ordinal),
+            "Multimon-NG preset and JSON/text parser identify data protocols and IDs");
+
+        string executableForValidation = Environment.ProcessPath
+            ?? throw new InvalidOperationException("Current process path is unavailable.");
+        var routedConfig = new RobotConfig
+        {
+            DsdFmeExecutablePath = executableForValidation,
+            MultimonNgExecutablePath = executableForValidation
+        };
+        var routedClient = new SidecarDecoderClient(() => routedConfig);
+        Check(routedClient.IsEnabled && routedClient.CanDecode(SignalKind.DigitalVoice)
+            && routedClient.CanDecode(SignalKind.DataBurst)
+            && !routedClient.CanDecode(SignalKind.CarrierSpur)
+            && SidecarDecoderClient.ResolveProfile(routedConfig, SignalKind.DigitalVoice) == SidecarProfile.DsdFme
+            && SidecarDecoderClient.ResolveProfile(routedConfig, SignalKind.DataBurst) == SidecarProfile.MultimonNg,
+            "configured sidecar routes DigitalVoice to DSD-FME and DataBurst to Multimon-NG");
+        var fallbackConfig = new RobotConfig
+        {
+            DigitalDecoderExecutablePath = executableForValidation,
+            SidecarProfile = SidecarProfile.MultimonNg,
+            DigitalDecoderArguments = SidecarDecoderClient.GetPresetArguments(SidecarProfile.MultimonNg)
+        };
+        Check(SidecarDecoderClient.ResolveProfile(fallbackConfig, SignalKind.DataBurst) == SidecarProfile.MultimonNg
+            && SidecarDecoderClient.ResolveProfile(fallbackConfig, SignalKind.DigitalVoice) == null,
+            "selected profile acts as a type-matched fallback without routing digital voice to Multimon-NG");
+
+        string stereoPath = Path.Combine(Path.GetTempPath(), "RandySDR-stereo-" + Guid.NewGuid() + ".wav");
+        try
+        {
+            using (var writer = new WaveFileWriter(stereoPath, new WaveFormat(Sr, 16, 2)))
+                writer.Write(new byte[4096], 0, 4096);
+            DigitalDecodeFailure? multimonInputFailure = null;
+            SidecarDiagnostic? stereoDiagnostic = null;
+            try
+            {
+                new SidecarDecoderClient(() => routedConfig, diagnostic => stereoDiagnostic = diagnostic)
+                    .DecodeAsync(stereoPath, SignalKind.DataBurst, CancellationToken.None).GetAwaiter().GetResult();
+            }
+            catch (DigitalDecoderException ex) { multimonInputFailure = ex.Failure; }
+            Check(multimonInputFailure == DigitalDecodeFailure.UnsupportedInput
+                && stereoDiagnostic is { Outcome: "UnsupportedInput", Route: "MultimonNg",
+                    InputChannels: 2, InputSampleRate: Sr, ProcessStarted: false }
+                && stereoDiagnostic.Reason?.Contains("mono", StringComparison.OrdinalIgnoreCase) == true,
+                "Multimon-NG logs non-mono WAV preflight rejection before launching the sidecar");
+        }
+        finally { if (File.Exists(stereoPath)) File.Delete(stereoPath); }
+
+        string directory = Path.Combine(Path.GetTempPath(), "RandySDR-digital-decoder-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string path = Path.Combine(directory, "digital.wav");
+            using (var writer = new WavClipWriter(path, Sr)) writer.Write(Tone(1000, 3));
+            var constructor = typeof(RobotController).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null,
+                new[] { typeof(RobotConfig), typeof(RobotStore), typeof(Func<double>),
+                    typeof(Func<string, CancellationToken, Task<string>>), typeof(IDigitalDecoder) }, null)!;
+            int transcriptionCalls = 0;
+            Func<string, CancellationToken, Task<string>> fakeTranscribe = (_, _) =>
+            {
+                transcriptionCalls++;
+                return Task.FromResult("must not reach Whisper");
+            };
+
+            var noDecoder = new FixedDigitalDecoder(false, null);
+            var noDecoderStore = new RobotStore(Path.Combine(directory, "no-decoder.db"));
+            using (var controller = (RobotController)constructor.Invoke(new object[]
+            {
+                new RobotConfig { ClipFolder = directory, Transcribe = true, MinFreeGb = 0 },
+                noDecoderStore, (Func<double>)(() => 25_000), fakeTranscribe, noDecoder
+            }))
+            {
+                var clip = new ClipResult(new ClipInfo(1, 150_000_000, "NFM", 10), path,
+                    DateTime.UtcNow, 3, 3, "released", false, SignalKind.DigitalVoice);
+                typeof(RobotController).GetMethod("ProcessClip", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(controller, new object[] { clip });
+                var row = noDecoderStore.RecentClips(1).Single();
+                Check(row is { SignalKind: SignalKind.DigitalVoice, Transcript: "", Status: "decode-unavailable",
+                        DecodeSummary: "Digital voice (WAV saved; no decoder configured)" }
+                    && controller.AiBacklog == 0 && transcriptionCalls == 0 && noDecoder.Calls == 0
+                    && controller.Logger.GetLastSidecarDiagnostic(row.Id) is
+                        { Outcome: "NotConfigured", SignalKind: SignalKind.DigitalVoice },
+                    "DigitalVoice is hard-blocked before Whisper and recorded as un-decoded when no decoder is configured");
+            }
+
+            var decoder = new FixedDigitalDecoder(true, new DigitalDecodeResult(
+                DigitalProtocol.DMR, "12", 2, "1234", true, "Encrypted traffic"));
+            var decoderStore = new RobotStore(Path.Combine(directory, "decoder.db"));
+            using (var controller = (RobotController)constructor.Invoke(new object[]
+            {
+                new RobotConfig { ClipFolder = directory, Transcribe = true, MinFreeGb = 0 },
+                decoderStore, (Func<double>)(() => 25_000), fakeTranscribe, decoder
+            }))
+            {
+                var clip = new ClipResult(new ClipInfo(2, 150_000_000, "NFM", 10), path,
+                    DateTime.UtcNow, 3, 3, "released", false, SignalKind.DataBurst);
+                typeof(RobotController).GetMethod("ProcessClip", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(controller, new object[] { clip });
+                bool decoded = SpinWait.SpinUntil(() => decoderStore.RecentClips(1).SingleOrDefault()?.Status == "decoded-encrypted",
+                    TimeSpan.FromSeconds(10));
+                var row = decoderStore.RecentClips(1).Single();
+                Check(decoded && row.SignalKind == SignalKind.DigitalVoice && row.Transcript.Length == 0
+                    && row.Status == "decoded-encrypted"
+                    && row.DecodeSummary == "DMR | Encrypted | Color Code 12 | Slot 2 | ID 1234 | Encrypted traffic"
+                    && decoder.Calls == 1 && transcriptionCalls == 0,
+                    "digital decode runs on the AI worker and persists protocol/encryption metadata without Whisper");
+                controller.Reprocess(row.Id);
+                bool rerunDecoded = SpinWait.SpinUntil(() => decoder.Calls == 2
+                    && decoderStore.GetClip(row.Id)?.Status == "decoded-encrypted", TimeSpan.FromSeconds(10));
+                Check(rerunDecoded && transcriptionCalls == 0,
+                    "Re-run AI routes an already classified digital clip to the decoder and never Whisper");
+            }
+
+            var crcDecoder = new FixedDigitalDecoder(true, crcFailed);
+            var crcStore = new RobotStore(Path.Combine(directory, "crc.db"));
+            using (var controller = (RobotController)constructor.Invoke(new object[]
+            {
+                new RobotConfig { ClipFolder = directory, Transcribe = true, MinFreeGb = 0 },
+                crcStore, (Func<double>)(() => 25_000), fakeTranscribe, crcDecoder
+            }))
+            {
+                var clip = new ClipResult(new ClipInfo(22, 150_000_000, "NFM", 10), path,
+                    DateTime.UtcNow, 3, 3, "released", false, SignalKind.DataBurst);
+                typeof(RobotController).GetMethod("ProcessClip", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(controller, new object[] { clip });
+                bool done = SpinWait.SpinUntil(() => crcStore.RecentClips(1).Single().Status == "decode-partial-sync",
+                    TimeSpan.FromSeconds(10));
+                var row = crcStore.RecentClips(1).Single();
+                Check(done && row.SignalKind == SignalKind.DataBurst && row.Transcript == ""
+                    && row.DecodeSummary?.Contains("CRC", StringComparison.OrdinalIgnoreCase) == true
+                    && !row.DecodeSummary.Contains("Clear", StringComparison.OrdinalIgnoreCase)
+                    && !row.DecodeSummary.Contains("Color Code", StringComparison.OrdinalIgnoreCase)
+                    && transcriptionCalls == 0,
+                    "CRC-failed partial sync persists as unverified, without a clean decode or Whisper");
+            }
+
+            string weakPath = Path.Combine(directory, "weak-digital.wav");
+            var weakSignal = Noise(3, 0.03, 2);
+            for (int i = 0; i < weakSignal.Length; i++)
+            {
+                double t = (double)i / Sr;
+                weakSignal[i] += (float)((0.5 + 0.45 * Math.Sin(t * 2.48))
+                    * 0.12 * Math.Sin(2 * Math.PI * 1000 * t));
+            }
+            using (var writer = new WavClipWriter(weakPath, Sr)) writer.Write(weakSignal);
+            var weakDecoder = new FixedDigitalDecoder(true, null);
+            var weakStore = new RobotStore(Path.Combine(directory, "weak.db"));
+            var weakConfig = new RobotConfig { ClipFolder = directory, Transcribe = true, MinFreeGb = 0,
+                DigitalDecoderMinConfidence = 0.99 };
+            using (var controller = (RobotController)constructor.Invoke(new object?[]
+            {
+                weakConfig, weakStore, (Func<double>)(() => 25_000), null, weakDecoder
+            }))
+            {
+                var clip = new ClipResult(new ClipInfo(23, 150_000_000, "NFM", 10), weakPath,
+                    DateTime.UtcNow, 3, 3, "released", false);
+                typeof(RobotController).GetMethod("ProcessClip", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(controller, new object[] { clip });
+                var row = weakStore.RecentClips(1).Single();
+                Check(row is { SignalKind: SignalKind.DataBurst, SignalClassifierConfidence: < 0.99,
+                        Status: "decode-low-confidence" }
+                    && weakDecoder.Calls == 0 && weakStore.PendingAiCount() == 0 && File.Exists(weakPath),
+                    $"new low-confidence digital recording is not queued and retains its WAV ({row.SignalKind}, {row.SignalClassifierConfidence}, {row.Status})");
+                var below = typeof(RobotController).GetMethod("IsBelowDecoderConfidence",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                bool Gate(double? confidence) => (bool)below.Invoke(controller, new object?[] { confidence })!;
+                weakConfig.DigitalDecoderMinConfidence = new RobotConfig().DigitalDecoderMinConfidence;
+                Check(weakConfig.DigitalDecoderMinConfidence == 0.67 && Gate(0.55)
+                    && !Gate(0.67) && !Gate(null),
+                    "default confidence threshold is inclusive and unknown confidence remains eligible");
+                weakConfig.DigitalDecoderMinConfidence = 0.55;
+                Check(!Gate(0.55), "confidence threshold is configurable");
+            }
+
+            string contextDb = Path.Combine(directory, "context.db");
+            long contextId;
+            using (var seedStore = new RobotStore(contextDb))
+            {
+                var classifiedClip = new ClipResult(new ClipInfo(3, 150_000_000, "NFM", 10), path,
+                    DateTime.UtcNow, 120, 120, "released", false);
+                var classification = new SignalClassificationResult(SignalKind.DigitalVoice, 0.55, false, 0, 0, 0);
+                contextId = seedStore.InsertClip(classifiedClip, null, 1, true, classification);
+            }
+            var contextDecoder = new FixedDigitalDecoder(true,
+                new DigitalDecodeResult(DigitalProtocol.Unknown, null, null, null, false, "No sync"));
+            var contextStore = new RobotStore(contextDb);
+            using (var controller = (RobotController)constructor.Invoke(new object[]
+            {
+                new RobotConfig { ClipFolder = directory, Transcribe = true, MinFreeGb = 0 },
+                contextStore, (Func<double>)(() => 25_000), fakeTranscribe, contextDecoder
+            }))
+            {
+                bool skipped = SpinWait.SpinUntil(() => contextStore.GetClip(contextId)?.Status == "decode-low-confidence"
+                    && controller.Logger.GetLastSidecarDiagnostic(contextId) is { Outcome: "LowConfidence" },
+                    TimeSpan.FromSeconds(10));
+                Check(skipped && contextDecoder.Calls == 0
+                    && contextStore.GetClip(contextId) is
+                        { ClassifierSignalKind: SignalKind.DigitalVoice, SignalClassifierConfidence: 0.55, DurationSec: 120 }
+                    && contextStore.GetClip(contextId)?.DecodeSummary?.Contains("Re-run AI", StringComparison.Ordinal) == true
+                    && controller.Logger.GetLastSidecarDiagnostic(contextId) is { Outcome: "LowConfidence" }
+                    && transcriptionCalls == 0,
+                    "queued low-confidence digital clip skips decoder and Whisper while retaining the WAV");
+                controller.Reprocess(contextId);
+                bool done = SpinWait.SpinUntil(() => contextStore.GetClip(contextId)?.Status == "decode-no-result",
+                    TimeSpan.FromSeconds(10));
+                Check(done && contextStore.GetClip(contextId) is
+                        { ClassifierSignalKind: SignalKind.DigitalVoice, SignalClassifierConfidence: 0.55, DurationSec: 120 }
+                    && contextDecoder.Context is
+                        { ClipId: var id, ClassifierSignalKind: SignalKind.DigitalVoice,
+                            SignalClassifierConfidence: 0.55, ClipDurationSeconds: 120 } && id == contextId
+                    && transcriptionCalls == 0,
+                    "queued clip preserves heuristic confidence and duration across restart into decoder context");
+                controller.Config.DigitalDecoderExecutablePath = "default-decoder.exe";
+                controller.Config.DigitalDecoderArguments = "--default \"{clipPath}\"";
+                controller.Config.DsdFmeExecutablePath = "dedicated-dsd.exe";
+                controller.Config.MultimonNgExecutablePath = "dedicated-multimon.exe";
+                using var settings = new RobotSettingsForm(controller);
+                var confidenceControl = (NumericUpDown)typeof(RobotSettingsForm)
+                    .GetField("_decoderMinConfidence", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(settings)!;
+                Check(confidenceControl.Value == 0.67m,
+                    "decoder settings load the configured confidence threshold");
+                var preview = (TextBox)settings.Controls.Find("decoderRoutePreview", true).Single();
+                Check(preview.Text.Contains("dedicated-dsd.exe", StringComparison.Ordinal)
+                    && preview.Text.Contains("dedicated-multimon.exe", StringComparison.Ordinal)
+                    && preview.Text.Contains("\"-s\",\"{sampleRate}\"", StringComparison.Ordinal)
+                    && !preview.Text.Contains("--default", StringComparison.Ordinal),
+                    "settings show separate dedicated route executables and exact preset argument tokens");
+                var dsdPathBox = (TextBox)typeof(RobotSettingsForm)
+                    .GetField("_dsdFmeExecutable", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(settings)!;
+                dsdPathBox.Text = "";
+                Check(preview.Text.Contains("default-decoder.exe", StringComparison.Ordinal)
+                    && preview.Text.Contains("--default", StringComparison.Ordinal),
+                    "settings route preview updates to the default executable and arguments");
+            }
+
+            string manualDb = Path.Combine(directory, "manual.db");
+            long manualId;
+            using (var seedStore = new RobotStore(manualDb))
+            {
+                var clip = new ClipResult(new ClipInfo(24, 150_000_000, "NFM", 10), path,
+                    DateTime.UtcNow, 3, 3, "released", false, SignalKind.DigitalVoice);
+                var classification = new SignalClassificationResult(SignalKind.DigitalVoice, 0.55, false, 0, 0, 0);
+                manualId = seedStore.InsertClip(clip, null, 1, false, classification);
+                seedStore.QueueAi(manualId);
+                seedStore.ScheduleAiRetry(manualId, 0, "ai-failed", DateTime.UtcNow.AddMinutes(-5));
+            }
+            var manualStore = new RobotStore(manualDb);
+            Check(manualStore.NextAiClip(DateTime.UtcNow) is { ManualOverride: true, Attempts: 1 },
+                "manual override survives retry scheduling and database reopen");
+            var manualDecoder = new FixedDigitalDecoder(true, null);
+            using (var controller = (RobotController)constructor.Invoke(new object[]
+            {
+                new RobotConfig { ClipFolder = directory, Transcribe = true, MinFreeGb = 0 },
+                manualStore, (Func<double>)(() => 25_000), fakeTranscribe, manualDecoder
+            }))
+            {
+                bool done = SpinWait.SpinUntil(() => manualStore.GetClip(manualId)?.Status == "decode-no-result",
+                    TimeSpan.FromSeconds(10));
+                Check(done && manualDecoder.Calls == 1 && transcriptionCalls == 0,
+                    "persisted manual override bypasses confidence gate but not Whisper gate");
+            }
+
+            using var transcriber = new WhisperTranscriber(() => new RobotConfig());
+            string blocked = transcriber.TranscribeAsync(Path.Combine(directory, "missing.wav"),
+                SignalKind.DigitalVoice, CancellationToken.None).GetAwaiter().GetResult();
+            Check(blocked.Length == 0 && transcriber.Status == "Whisper idle",
+                "Whisper's signal-kind overload returns before loading or invoking the model for digital audio");
+
+            string spacedClipPath = Path.Combine(directory, "clip path.wav");
+            string executable = Environment.ProcessPath ?? throw new InvalidOperationException("Current process path is unavailable.");
+            string prefix = Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+                ? $"exec \"{Assembly.GetExecutingAssembly().Location}\" " : "";
+
+            System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+            var cp437 = System.Text.Encoding.GetEncoding(437);
+            var decodeOutput = typeof(SidecarDecoderClient).GetMethod("DecodeProcessOutput",
+                BindingFlags.Static | BindingFlags.NonPublic)!;
+            string banner = "\u250c\u2500\u2510\n\u2502 Build info \u2502\n\u2514\u2500\u2518\n";
+            string decodedCp437 = (string)decodeOutput.Invoke(null, new object[] { cp437.GetBytes(banner), cp437 })!;
+            string decodedUtf8 = (string)decodeOutput.Invoke(null,
+                new object[] { System.Text.Encoding.UTF8.GetBytes(banner), cp437 })!;
+            var sanitizeOutput = typeof(SidecarDecoderClient).GetMethod("SanitizeTail",
+                BindingFlags.Static | BindingFlags.NonPublic)!;
+            string cleanCp437 = (string)sanitizeOutput.Invoke(null, new object[] { decodedCp437, true })!;
+            Check(decodedCp437 == banner && decodedUtf8 == banner
+                && cleanCp437.Contains("Build info", StringComparison.Ordinal)
+                && !cleanCp437.Contains('\u2502') && !cleanCp437.Contains('\u2500'),
+                "sidecar output uses valid UTF-8 before OEM fallback and correctly decodes CP437 box characters");
+
+            using (var diagnosticLogger = new RobotLogger(directory, "sidecar-check.txt"))
+            {
+                var dsdConfig = new RobotConfig
+                {
+                    DigitalDecoderExecutablePath = executable,
+                    SidecarProfile = SidecarProfile.DsdFme,
+                    DigitalDecoderArguments = prefix + "--robot-checks-decoder-dsd \"{clipPath}\" -o null -s {sampleRate}"
+                };
+                var dsdClient = new SidecarDecoderClient(() => dsdConfig, diagnosticLogger.LogSidecarDiagnostic);
+                var context = new DigitalDecodeContext(100, SignalKind.DigitalVoice, 0.55, 120);
+                dsdClient.DecodeAsync(path, SignalKind.DigitalVoice, context, CancellationToken.None).GetAwaiter().GetResult();
+                var dsdDiagnostic = diagnosticLogger.GetLastSidecarDiagnostic(100);
+                Check(dsdDiagnostic is { ClassifierSignalKind: SignalKind.DigitalVoice,
+                        SignalClassifierConfidence: 0.55, ClipDurationSeconds: 120, Outcome: "Decoded" }
+                    && dsdDiagnostic.Arguments.TakeLast(4).SequenceEqual(new[] { "-o", "null", "-s", "48000" })
+                    && dsdDiagnostic.StderrTail.Contains("Build info: DSD-FME", StringComparison.Ordinal)
+                    && dsdDiagnostic.StderrTail.Contains("Sync: +DMR", StringComparison.Ordinal)
+                    && dsdDiagnostic.StderrTail.Contains("Audio header error", StringComparison.Ordinal)
+                    && !dsdDiagnostic.StderrTail.Contains('\u2502')
+                    && !dsdDiagnostic.StderrTail.Contains('\u2003')
+                    && !dsdDiagnostic.StderrTail.Contains("+---+", StringComparison.Ordinal)
+                    && !dsdDiagnostic.StderrTail.Contains("\u00e2\u20ac", StringComparison.Ordinal),
+                    "DSD-FME diagnostics retain meaningful UTF-8 stderr, strip banner art and include clip context");
+                string path96 = Path.Combine(directory, "audio96.wav");
+                using (var writer = new WavClipWriter(path96, 96_000)) writer.Write(Tone(1000, 0.1));
+                dsdClient.DecodeAsync(path96, SignalKind.DigitalVoice, 107, CancellationToken.None).GetAwaiter().GetResult();
+                Check(diagnosticLogger.GetLastSidecarDiagnostic(107)?.Arguments.TakeLast(2)
+                    .SequenceEqual(new[] { "-s", "96000" }) == true,
+                    "DSD-FME WAV sample-rate argument resolves to 96000 for 96 kHz input");
+                string tokenPath = Path.Combine(directory, "clip-{sampleRate}.wav");
+                using (var writer = new WavClipWriter(tokenPath, Sr)) writer.Write(Tone(1000, 0.1));
+                dsdClient.DecodeAsync(tokenPath, SignalKind.DigitalVoice, 108, CancellationToken.None).GetAwaiter().GetResult();
+                Check(diagnosticLogger.GetLastSidecarDiagnostic(108)?.Arguments.Contains(tokenPath) == true,
+                    "sample-rate substitution never rewrites the input WAV path");
+
+                dsdConfig.DigitalDecoderArguments = prefix + "--robot-checks-decoder-crc \"{clipPath}\"";
+                DigitalDecodeResult? crcResult = dsdClient.DecodeAsync(path, SignalKind.DigitalVoice, 109, CancellationToken.None).GetAwaiter().GetResult();
+                Check(crcResult is { Quality: DigitalDecodeQuality.PartialSync }
+                    && crcResult.Summary.Contains("CRC", StringComparison.Ordinal)
+                    && diagnosticLogger.GetLastSidecarDiagnostic(109) is
+                        { Outcome: "PartialSync", IsEncrypted: null },
+                    "CRC-failed DSD-FME invocation records partial sync, not decoded or clear");
+
+                var failureConfig = new RobotConfig
+                {
+                    DigitalDecoderExecutablePath = executable,
+                    DigitalDecoderArguments = prefix + "--robot-checks-decoder-fail \"{clipPath}\" --token argument-secret",
+                    DigitalDecoderTimeoutSeconds = 5
+                };
+                var diagnosticClient = new SidecarDecoderClient(() => failureConfig, diagnosticLogger.LogSidecarDiagnostic);
+                try { diagnosticClient.DecodeAsync(path, SignalKind.DataBurst, 101, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (InvalidOperationException) { }
+                var failure = diagnosticLogger.GetLastSidecarDiagnostic(101);
+                string persistedDiagnostic;
+                using (var stream = new FileStream(diagnosticLogger.LogFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var reader = new StreamReader(stream))
+                    persistedDiagnostic = reader.ReadToEnd();
+                Check(failure is { SignalKind: SignalKind.DataBurst, Route: "Fallback", Profile: SidecarProfile.Custom,
+                        ProcessStarted: true, ExitCode: 7, Outcome: "NonZeroExit", StdoutEmpty: false }
+                    && failure.ExecutablePath == Path.GetFullPath(executable)
+                    && failure.Arguments.Contains(path) && failure.Arguments.Contains("[REDACTED]")
+                    && !string.Join(" ", failure.Arguments).Contains("argument-secret", StringComparison.Ordinal)
+                    && !failure.StdoutTail.Contains("diagnostic-line-0", StringComparison.Ordinal)
+                    && failure.StdoutTail.Contains("diagnostic-line-29", StringComparison.Ordinal)
+                    && !failure.StdoutTail.Contains("output-secret", StringComparison.Ordinal)
+                    && !failure.StderrTail.Contains("stderr-secret", StringComparison.Ordinal)
+                    && !failure.StdoutTail.Contains("bearer-secret", StringComparison.Ordinal)
+                    && failure.StdoutTail.Length <= 2048 && failure.StderrTail.Length <= 2048
+                    && System.Text.Encoding.UTF8.GetByteCount(failure.StderrTail) <= 2048
+                    && persistedDiagnostic.Contains("\"ClipId\":101", StringComparison.Ordinal),
+                    "sidecar failure logs a correlated route, exit code, bounded sanitized tails and redacted arguments");
+
+                failureConfig.DigitalDecoderArguments = prefix + "--robot-checks-decoder-empty \"{clipPath}\"";
+                try { diagnosticClient.DecodeAsync(path, SignalKind.DataBurst, 102, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (InvalidOperationException) { }
+                Check(diagnosticLogger.GetLastSidecarDiagnostic(102) is { Outcome: "EmptyStdout", ExitCode: 0, StdoutEmpty: true },
+                    "empty custom decoder stdout is recorded distinctly");
+
+                failureConfig.DigitalDecoderArguments = prefix + "--robot-checks-decoder-encrypted \"{clipPath}\"";
+                diagnosticClient.DecodeAsync(path, SignalKind.DigitalVoice, 105, CancellationToken.None).GetAwaiter().GetResult();
+                Check(diagnosticLogger.GetLastSidecarDiagnostic(105) is
+                    { Outcome: "Encrypted", Protocol: DigitalProtocol.DMR, IsEncrypted: true, ExitCode: 0 },
+                    "encrypted decoder output is distinguished from execution failure in diagnostics");
+
+                var soxConfig = new RobotConfig
+                {
+                    DigitalDecoderExecutablePath = executable,
+                    SidecarProfile = SidecarProfile.MultimonNg,
+                    DigitalDecoderArguments = prefix + "--robot-checks-decoder-sox \"{clipPath}\"",
+                    DigitalDecoderTimeoutSeconds = 5
+                };
+                var soxClient = new SidecarDecoderClient(() => soxConfig, diagnosticLogger.LogSidecarDiagnostic);
+                DigitalDecodeFailure? soxFailure = null;
+                try { soxClient.DecodeAsync(path, SignalKind.DataBurst, 103, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (DigitalDecoderException ex) { soxFailure = ex.Failure; }
+                var sox = diagnosticLogger.GetLastSidecarDiagnostic(103);
+                Check(soxFailure == DigitalDecodeFailure.UnsupportedInput
+                    && sox is { Outcome: "MissingSox", Profile: SidecarProfile.MultimonNg,
+                        InputSampleRate: Sr, InputChannels: 1, TemporaryWavCreated: true,
+                        TemporarySampleRate: 22_050, TemporaryChannels: 1, ExitCode: 1 }
+                    && sox.InputDurationSeconds > 0 && sox.TemporaryDurationSeconds > 0
+                    && sox.StderrTail.Contains("sox: not found", StringComparison.Ordinal),
+                    "Multimon-NG logs source and temporary WAV metadata and reports missing SoX");
+
+                try { soxClient.DecodeAsync(Path.Combine(directory, "missing.wav"), SignalKind.DataBurst, 104, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (DigitalDecoderException) { }
+                Check(diagnosticLogger.GetLastSidecarDiagnostic(104) is
+                    { Outcome: "UnsupportedInput", ProcessStarted: false, TemporaryWavCreated: false,
+                        Reason: "The WAV clip is unavailable." },
+                    "missing WAV preflight rejection is logged without starting the decoder");
+
+                failureConfig.DigitalDecoderExecutablePath = Path.Combine(directory, "missing-decoder.exe");
+                try { diagnosticClient.DecodeAsync(path, SignalKind.DataBurst, 106, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (InvalidOperationException) { }
+                Check(diagnosticLogger.GetLastSidecarDiagnostic(106) is
+                    { Outcome: "PreflightRejected", Route: "Fallback", Profile: SidecarProfile.Custom, ProcessStarted: false }
+                    && diagnosticLogger.GetLastSidecarDiagnostic(106)?.Reason?.Contains("executable", StringComparison.OrdinalIgnoreCase) == true,
+                    "missing decoder executable is recorded as a route preflight rejection");
+            }
+            string arguments = "--robot-checks-decoder-sleep \"{clipPath}\"";
+            if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+                arguments = $"exec \"{Assembly.GetExecutingAssembly().Location}\" {arguments}";
+            var timeoutConfig = new RobotConfig
+            {
+                DigitalDecoderExecutablePath = executable,
+                SidecarProfile = SidecarProfile.Custom,
+                DigitalDecoderArguments = arguments,
+                DigitalDecoderTimeoutSeconds = 1
+            };
+            {
+                SidecarDiagnostic? timeoutDiagnostic = null;
+                var sidecar = new SidecarDecoderClient(() => timeoutConfig, diagnostic => timeoutDiagnostic = diagnostic);
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                DigitalDecodeFailure? failure = null;
+                try { sidecar.DecodeAsync(spacedClipPath, CancellationToken.None).GetAwaiter().GetResult(); }
+                catch (DigitalDecoderException ex) { failure = ex.Failure; }
+                string startedPath = spacedClipPath + ".started";
+                bool started = SpinWait.SpinUntil(() => File.Exists(startedPath), TimeSpan.FromSeconds(2));
+                int childPid = started ? int.Parse(File.ReadAllText(startedPath)) : 0;
+                bool exited = childPid > 0 && SpinWait.SpinUntil(() =>
+                {
+                    try
+                    {
+                        using var child = System.Diagnostics.Process.GetProcessById(childPid);
+                        return child.HasExited;
+                    }
+                    catch (ArgumentException) { return true; }
+                }, TimeSpan.FromSeconds(3));
+                Check(failure == DigitalDecodeFailure.TimedOut && started && exited
+                    && !File.Exists(spacedClipPath + ".completed") && elapsed.Elapsed < TimeSpan.FromSeconds(5)
+                    && timeoutDiagnostic is { Outcome: "TimedOut", TimedOut: true, KillAttempted: true, KillSucceeded: true },
+                    "sidecar timeout kills the child process and preserves a distinct TimedOut result");
+            }
+
+            string unsupportedPath = Path.Combine(directory, "unsupported-44100.wav");
+            using (var writer = new WavClipWriter(unsupportedPath, 44_100)) writer.Write(Tone(1000, 0.1));
+            var unsupportedConfig = new RobotConfig
+            {
+                DigitalDecoderExecutablePath = executable,
+                SidecarProfile = SidecarProfile.DsdFme,
+                DigitalDecoderArguments = SidecarDecoderClient.GetPresetArguments(SidecarProfile.DsdFme),
+                DigitalDecoderTimeoutSeconds = 5
+            };
+            DigitalDecodeFailure? unsupportedFailure = null;
+            SidecarDiagnostic? unsupportedDiagnostic = null;
+            try { new SidecarDecoderClient(() => unsupportedConfig, diagnostic => unsupportedDiagnostic = diagnostic)
+                    .DecodeAsync(unsupportedPath, CancellationToken.None).GetAwaiter().GetResult(); }
+            catch (DigitalDecoderException ex) { unsupportedFailure = ex.Failure; }
+            Check(unsupportedFailure == DigitalDecodeFailure.UnsupportedInput
+                && unsupportedDiagnostic is { Outcome: "UnsupportedInput", InputSampleRate: 44_100, InputChannels: 1, ProcessStarted: false },
+                "DSD-FME logs unsupported WAV rates before starting the process");
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
     private static void PolicyChecks()
     {
         var now = DateTime.UtcNow;
@@ -542,10 +1182,12 @@ internal static class Program
             "decode metadata can be populated after recording");
         using (var metadataStore = new RobotStore(":memory:"))
         {
-            long digitalId = metadataStore.InsertClip(res with { SignalKind = SignalKind.DigitalVoice, DecodeSummary = "digital",
+            const string digitalSummary = "DMR | ENCRYPTED | CC/NAC 12 | Slot 2 | ID 1234";
+            long digitalId = metadataStore.InsertClip(res with { SignalKind = SignalKind.DigitalVoice, DecodeSummary = digitalSummary,
                 SquelchTailStartSec = 3.5 }, null, key);
-            Check(metadataStore.GetClip(digitalId) is { SignalKind: SignalKind.DigitalVoice, DecodeSummary: "digital",
-                SquelchTailStartSec: 3.5 },
+            metadataStore.SetDecodeMetadata(digitalId, SignalKind.DigitalVoice, digitalSummary, "decoded");
+            Check(metadataStore.GetClip(digitalId) is { SignalKind: SignalKind.DigitalVoice, DecodeSummary: digitalSummary,
+                SquelchTailStartSec: 3.5, Status: "decoded" },
                 "recorded decode metadata and squelch tail are persisted");
         }
         Check(id > 0 && s.GetClip(id) is { Class: "TONE", Status: "non-voice" }, "non-voice clip has final triage status");
@@ -601,20 +1243,51 @@ internal static class Program
             {
                 var clip = new ClipResult(new ClipInfo(1, 27_185_000, "AM", 10), "test.wav",
                     DateTime.UtcNow, 2, 2, "released", false);
-                robot.Store.InsertClip(clip, null, 1);
+                long clipId = robot.Store.InsertClip(clip, null, 1);
+                robot.Store.SetDecodeMetadata(clipId, SignalKind.DataBurst,
+                    "Data burst (un-decoded)", "transcription-skipped");
+                robot.Store.SetSignalClassification(clipId,
+                    new SignalClassificationResult(SignalKind.DigitalVoice, 0.55, false, 0, 0, 0));
                 typeof(Form1).GetMethod("RefreshRobotLists", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(form, null);
                 var list = (ListView)typeof(Form1).GetField("_lstRobotClips", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
                 var row = list.Items.Cast<ListViewItem>().Single();
                 Check(list.Columns[8].Text == "Band / Use" && list.Columns[8].Width == 165
                     && list.Columns[9].Text == "Transcript" && row.SubItems[8].Text == "CB 19 • Truckers"
-                    && row.ToolTipText == row.SubItems[8].Text,
-                    "recent clips show one compact band/use column with its full tooltip");
+                    && row.ToolTipText == row.SubItems[8].Text && row.SubItems[5].Text == "Skipped: burst"
+                    && row.SubItems[10].Text == nameof(SignalKind.DataBurst)
+                    && list.Columns[11].Text == "Digital decode" && row.SubItems[11].Text == "Data burst (un-decoded)",
+                    "recent clips explain skipped Whisper, show decode metadata and retain the compact band/use column");
                 _ = list.Handle;
+                row.Selected = true;
+                robot.Logger.LogSidecarDiagnostic(new SidecarDiagnostic
+                {
+                    ClipId = clipId, SignalKind = SignalKind.DataBurst, Route = "MultimonNg",
+                    Profile = SidecarProfile.MultimonNg, Outcome = "MissingSox", Reason = "SoX unavailable"
+                });
+                typeof(Form1).GetMethod("UpdateClipInspector", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(form, null);
+                var decodeInspector = (TextBox)form.Controls.Find("inspectorDecode", true).Single();
+                Check(decodeInspector.Text.Contains("Data burst (un-decoded)", StringComparison.Ordinal)
+                    && decodeInspector.Text.Contains(nameof(SignalKind.DataBurst), StringComparison.Ordinal)
+                    && decodeInspector.Text.Contains("MissingSox", StringComparison.Ordinal)
+                    && decodeInspector.Text.Contains("MultimonNg", StringComparison.Ordinal)
+                    && decodeInspector.Text.Contains("55", StringComparison.Ordinal)
+                    && decodeInspector.Text.Contains("possible interference", StringComparison.Ordinal)
+                    && decodeInspector.Text.Contains("Clip duration: 2", StringComparison.Ordinal),
+                    "clip inspector exposes decode metadata and the selected clip's latest diagnostic");
                 list.Columns[8].Width = 45;
                 Check(row.SubItems[8].Text.EndsWith("…", StringComparison.Ordinal)
                     && row.ToolTipText == "CB 19 • Truckers", "narrow band column truncates with an ellipsis");
                 list.Columns[8].Width = 165;
                 Check(row.SubItems[8].Text == row.ToolTipText, "resizing restores the complete band hint");
+                robot.Store.SetDecodeMetadata(clipId, SignalKind.DataBurst,
+                    "Data burst (WAV saved; no decoder configured)", "decode-unavailable");
+                typeof(Form1).GetMethod("RefreshRobotLists", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(form, null);
+                row = list.Items.Cast<ListViewItem>().Single();
+                Check(row.SubItems[5].Text == "WAV saved (no decoder)"
+                    && row.SubItems[11].Text.Contains("WAV saved", StringComparison.Ordinal)
+                    && !row.SubItems[11].Text.Contains("NotConfigured", StringComparison.Ordinal),
+                    "recent clips describe an un-decoded WAV without exposing NotConfigured as a clip state");
             }
             finally { robot.Dispose(); }
         }
@@ -764,9 +1437,18 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',1,1,3,'VOICE',2,
             "configured filler phrases replace the defaults and can overlap");
         config.WhisperShortClipFillerPhrases = Array.Empty<string>();
         Check(!TranscriptJunkClassifier.IsJunk("thank you", 2, config), "empty filler list disables phrase filtering");
+        Check(WhisperTranscriber.IsJunkTranscript("I'm sorry.", 2, 0.8, 0.1, 0.9, config)
+            && WhisperTranscriber.IsJunkTranscript("I'm sorry.", 10, 0.05, 0.1, 0.9, config)
+            && WhisperTranscriber.IsJunkTranscript("I'm sorry.", 10, 0.8, 0.55, 0.9, config)
+            && !WhisperTranscriber.IsJunkTranscript("I am sorry, unit five.", 2, 0.8, 0.1, 0.9, config)
+            && WhisperTranscriber.IsJunkTranscript(
+                string.Join(" ", Enumerable.Repeat("go go go", 20)), 10, 0.8, 0.1, 0.9, config),
+            "known filler is junk only with short duration or weak audio/confidence evidence");
 
         Check(WhisperTranscriber.PrepareAudio(new float[Sr * 3], Sr).Length == 0,
             "silent audio is gated before model loading");
+        Check(SpeechSkipDetector.MeasureVoicedRatio(new float[Sr * 3], Sr) == 0,
+            "silence has no voiced frames");
         Check(WhisperTranscriber.PrepareAudio(Tone(1000, 3), Sr).Length == 0,
             "steady tone is gated before transcription");
         var voice = SpeechLike(2);
@@ -1328,16 +2010,32 @@ VALUES('old.wav','2025-01-01T00:00:00.0000000Z',146520000,'NFM',1,1,3,'VOICE',2,
     {
         var defaults = new RobotConfig();
         Check(!defaults.SpeechEarlySkip && defaults.SpeechEarlySkipSeconds == 10
-            && !defaults.AnalyzeClips && !defaults.Transcribe && !defaults.Classify,
+            && !defaults.AnalyzeClips && !defaults.Transcribe && !defaults.Classify
+            && defaults.DigitalDecoderExecutablePath == "" && defaults.SidecarProfile == SidecarProfile.Custom
+            && defaults.DsdFmeExecutablePath == "" && defaults.MultimonNgExecutablePath == ""
+            && defaults.DigitalDecoderArguments == "{clipPath}" && defaults.DigitalDecoderTimeoutSeconds == 30,
             "screening, triage, transcription and classification are opt-in");
+        Check(!new SidecarDecoderClient(() => defaults).IsEnabled
+            && RobotConfig.ValidateDigitalDecoderSettings("", SidecarProfile.Custom, "", 0) == null
+            && RobotConfig.ValidateDigitalDecoderSettings(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString()),
+                SidecarProfile.Custom, "{clipPath}", 30) != null,
+            "decoder remains disabled by default and configured executable paths are validated");
         var original = new RobotConfig { SpeechEarlySkip = true, SpeechEarlySkipSeconds = 16, TriageMinSpeechRatio = 0.4,
             AnalyzeClips = true, PreRollSeconds = 2, ConfirmationSeconds = 0.4, HangSeconds = 1.5,
-            WhisperShortClipFillerPhrases = new[] { "custom filler" }, WhisperFillerMaxSeconds = 2.5 };
+            WhisperShortClipFillerPhrases = new[] { "custom filler" }, WhisperFillerMaxSeconds = 2.5,
+            DigitalDecoderExecutablePath = "decoder.exe", SidecarProfile = SidecarProfile.DsdFme,
+            DsdFmeExecutablePath = "dsd-fme.exe", MultimonNgExecutablePath = "multimon-ng.exe",
+            DigitalDecoderArguments = SidecarDecoderClient.GetPresetArguments(SidecarProfile.DsdFme),
+            DigitalDecoderTimeoutSeconds = 45, DigitalDecoderMinConfidence = 0.74 };
         var json = System.Text.Json.JsonSerializer.Serialize(original);
         var restored = System.Text.Json.JsonSerializer.Deserialize<RobotConfig>(json);
         Check(restored is { SpeechEarlySkip: true, SpeechEarlySkipSeconds: 16, TriageMinSpeechRatio: 0.4,
             AnalyzeClips: true, PreRollSeconds: 2, ConfirmationSeconds: 0.4, HangSeconds: 1.5,
-            WhisperFillerMaxSeconds: 2.5 } && restored.WhisperShortClipFillerPhrases.SequenceEqual(new[] { "custom filler" }),
+            WhisperFillerMaxSeconds: 2.5, DigitalDecoderExecutablePath: "decoder.exe",
+            DsdFmeExecutablePath: "dsd-fme.exe", MultimonNgExecutablePath: "multimon-ng.exe",
+            SidecarProfile: SidecarProfile.DsdFme, DigitalDecoderArguments: "-i \"{clipPath}\" -o null -s {sampleRate}",
+            DigitalDecoderTimeoutSeconds: 45, DigitalDecoderMinConfidence: 0.74 }
+            && restored.WhisperShortClipFillerPhrases.SequenceEqual(new[] { "custom filler" }),
             "new settings round trip");
     }
 

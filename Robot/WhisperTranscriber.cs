@@ -8,12 +8,20 @@ using Whisper.net.Ggml;
 
 namespace RandySDR
 {
+    public sealed record WhisperTranscriptionResult(
+        string Text, double DurationSeconds, double VoicedRatio,
+        double? NoSpeechProbability, double? AverageProbability);
+
     public sealed class WhisperTranscriber : IDisposable
     {
         private static readonly string[] HallucinationPhrases =
         {
             "thanks for watching", "thank you for watching", "subscribe", "please like", "[music]", "(music)",
-            "[blank_audio]", "www.", "subtitles by", "amara.org"
+            "[blank_audio]", "www.", "subtitles by", "amara.org", "i'm sorry"
+        };
+        private static readonly HashSet<string> KnownFillerPhrases = new(StringComparer.Ordinal)
+        {
+            "imsorry"
         };
 
         private readonly Func<RobotConfig> _config;
@@ -67,6 +75,8 @@ namespace RandySDR
             var cfg = _config();
             var b = factory.CreateBuilder()
                 .WithLanguage(string.IsNullOrWhiteSpace(cfg.WhisperLanguage) ? "auto" : cfg.WhisperLanguage)
+                .WithNoContext()
+                .WithProbabilities()
                 .WithNoSpeechThreshold((float)Math.Clamp(cfg.WhisperNoSpeechThreshold, 0, 1));
             if (cfg.WhisperThreads > 0) b = b.WithThreads(cfg.WhisperThreads);
             if (!string.IsNullOrWhiteSpace(cfg.WhisperPrompt)) b = b.WithPrompt(cfg.WhisperPrompt.Trim());
@@ -75,9 +85,25 @@ namespace RandySDR
 
         /// <summary>Transcribes a WAV clip. Returns an empty string when only hallucinations / silence were produced.</summary>
         public Task<string> TranscribeAsync(string wavPath, CancellationToken ct) =>
-            TranscribeAsync(wavPath, null, ct);
+            TranscribeAsync(wavPath, (double?)null, ct);
 
-        public async Task<string> TranscribeAsync(string wavPath, double? squelchTailStartSec, CancellationToken ct)
+        public Task<string> TranscribeAsync(string wavPath, SignalKind? signalKind, CancellationToken ct) =>
+            ShouldTranscribe(signalKind) ? TranscribeAsync(wavPath, ct) : Task.FromResult("");
+
+        public async Task<string> TranscribeAsync(string wavPath, double? squelchTailStartSec, CancellationToken ct) =>
+            (await TranscribeWithDiagnosticsAsync(wavPath, squelchTailStartSec, ct)).Text;
+
+        public Task<WhisperTranscriptionResult> TranscribeWithDiagnosticsAsync(
+            string wavPath, double? squelchTailStartSec, SignalKind? signalKind, CancellationToken ct) =>
+            ShouldTranscribe(signalKind)
+                ? TranscribeWithDiagnosticsAsync(wavPath, squelchTailStartSec, ct)
+                : Task.FromResult(new WhisperTranscriptionResult("", 0, 0, null, null));
+
+        public static bool ShouldTranscribe(SignalKind? signalKind) =>
+            signalKind is not (SignalKind.DigitalVoice or SignalKind.DataBurst or SignalKind.CarrierSpur);
+
+        public async Task<WhisperTranscriptionResult> TranscribeWithDiagnosticsAsync(
+            string wavPath, double? squelchTailStartSec, CancellationToken ct)
         {
             await _loadGate.WaitAsync(ct);
             try
@@ -90,22 +116,36 @@ namespace RandySDR
                 if (pcm.Length == 0)
                 {
                     Status = "No speech-like audio";
-                    return "";
+                    return new WhisperTranscriptionResult("", 0, 0, null, null);
                 }
+                double durationSeconds = pcm.Length / 16000d;
+                double voicedRatio = SpeechSkipDetector.MeasureVoicedRatio(pcm, 16000);
                 var factory = await EnsureFactoryAsync(ct);
                 if (pcm.Length < 16000) Array.Resize(ref pcm, 16000);
                 using var processor = BuildProcessor(factory);
                 var lines = new List<string>();
+                double? maxNoSpeechProbability = null;
+                double probabilitySum = 0;
+                int probabilityCount = 0;
                 Status = "Transcribing...";
                 await foreach (var seg in processor.ProcessAsync(pcm, ct))
                 {
                     string t = seg.Text.Trim();
+                    if (double.IsFinite(seg.NoSpeechProbability))
+                        maxNoSpeechProbability = Math.Max(maxNoSpeechProbability ?? 0, seg.NoSpeechProbability);
                     if (!AcceptSegment(t, seg.NoSpeechProbability, noSpeechThreshold)) continue;
                     if (lines.Count > 0 && string.Equals(lines[^1], t, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (double.IsFinite(seg.Probability))
+                    {
+                        probabilitySum += seg.Probability;
+                        probabilityCount++;
+                    }
                     lines.Add(t);
                 }
                 Status = "Whisper ready";
-                return string.Join(" ", lines);
+                return new WhisperTranscriptionResult(
+                    string.Join(" ", lines), durationSeconds, voicedRatio, maxNoSpeechProbability,
+                    probabilityCount > 0 ? probabilitySum / probabilityCount : null);
             }
             catch { Status = "Whisper unavailable"; throw; }
             finally { _loadGate.Release(); }
@@ -169,6 +209,28 @@ namespace RandySDR
         {
             string l = t.ToLowerInvariant();
             return HallucinationPhrases.Any(l.Contains);
+        }
+
+        public static bool IsJunkTranscript(
+            string text, double durationSeconds, double? voicedRatio,
+            double? noSpeechProbability, double? averageProbability, RobotConfig config)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            if (TranscriptJunkClassifier.IsJunk(text, durationSeconds, config) || IsRepetitiveLoop(text))
+                return true;
+            if (voicedRatio is double ratio && (!double.IsFinite(ratio) || ratio is < 0 or > 1)
+                || noSpeechProbability is double noSpeech && (!double.IsFinite(noSpeech) || noSpeech is < 0 or > 1)
+                || averageProbability is double probability && (!double.IsFinite(probability) || probability is < 0 or > 1))
+                throw new InvalidDataException("Invalid Whisper confidence or voiced-ratio metric.");
+
+            string normalized = string.Concat(text.Where(char.IsLetterOrDigit)).ToLowerInvariant();
+            if (!KnownFillerPhrases.Contains(normalized)) return false;
+            bool lowVoicedRatio = voicedRatio is double voiceRatio && voiceRatio < ClipAnalyzer.MinVoiceRatio;
+            bool highNoSpeechProbability = noSpeechProbability is double noSpeechScore
+                && noSpeechScore >= Math.Max(0.4, config.WhisperNoSpeechThreshold * 0.75);
+            bool lowTextConfidence = averageProbability is double textProbability && textProbability < 0.4;
+            return durationSeconds <= config.WhisperFillerMaxSeconds
+                || lowVoicedRatio || highNoSpeechProbability || lowTextConfidence;
         }
 
         /// <summary>Detects the classic "the the the the" / repeated-sentence decoder loop.</summary>

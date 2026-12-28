@@ -72,7 +72,7 @@ namespace RandySDR
                 settings.ShowDialog(this);
             };
 
-            _lstRobotClips = NewRobotList(true, "Mark", 55, "Time", 80, "MHz", 90, "Class", 80, "Sec", 50, "Status", 120, "Category", 100, "Urgency", 70, "Band / Use", 165, "Transcript", 240, "Signal kind", 110);
+            _lstRobotClips = NewRobotList(true, "Mark", 55, "Time", 80, "MHz", 90, "Class", 80, "Sec", 50, "Status", 120, "Category", 100, "Urgency", 70, "Band / Use", 165, "Transcript", 240, "Signal kind", 110, "Digital decode", 220);
             _lstRobotClips.ShowItemToolTips = true;
             _lstRobotClips.ColumnWidthChanged += (_, e) =>
             {
@@ -508,8 +508,24 @@ namespace RandySDR
             _inspectorDiagnostics.Text = $"End reason: {clip.EndReason}\r\nLockout ID: {clip.LockoutId?.ToString() ?? "none"}\r\n" +
                 (lockouts.Count == 0 ? "No active or suggested lockouts." :
                     string.Join("\r\n", lockouts.Select(l => $"{l.Status}: {l.Reason} (until {l.ExpiresUtc.ToLocalTime():g})"))) + recentSkips;
-            _inspectorDecode.Text = $"Signal kind: {clip.SignalKind?.ToString() ?? "not available"}\r\n\r\n" +
-                (clip.DecodeSummary ?? "No decode metadata available.");
+            SidecarDiagnostic? diagnostic = _robot.Logger.GetLastSidecarDiagnostic(clip.Id);
+            string classifier = clip.SignalClassifierConfidence is double confidence
+                ? $"{clip.ClassifierSignalKind?.ToString() ?? "unknown"} {confidence:P0}" +
+                  (clip.ClassifierSignalKind == SignalKind.DigitalVoice && confidence < 0.6
+                      ? " (low-confidence heuristic; possible interference)" : "")
+                : "not available";
+            string diagnostics = diagnostic == null
+                ? "No recent sidecar diagnostic in memory."
+                : $"Outcome: {diagnostic.Outcome} | Route: {diagnostic.Route} | Profile: {diagnostic.Profile?.ToString() ?? "none"}\r\n" +
+                  $"Elapsed: {diagnostic.ElapsedMilliseconds} ms | Exit: {diagnostic.ExitCode?.ToString() ?? "not started"} | Timeout: {diagnostic.TimedOut}\r\n" +
+                  $"Executable: {diagnostic.ExecutablePath ?? "not available"}\r\n" +
+                  $"Arguments: {System.Text.Json.JsonSerializer.Serialize(diagnostic.Arguments)}\r\n" +
+                  $"Reason: {diagnostic.Reason ?? "none"}\r\n" +
+                  $"Stdout tail:\r\n{diagnostic.StdoutTail}\r\nStderr tail:\r\n{diagnostic.StderrTail}";
+            _inspectorDecode.Text = $"Signal kind: {clip.SignalKind?.ToString() ?? "not available"}\r\n" +
+                $"Classifier: {classifier} | Clip duration: {clip.DurationSec:0.##} s\r\nProtocol / encryption / decode result:\r\n" +
+                (clip.DecodeSummary ?? "No decode metadata available.") + "\r\n\r\nLast sidecar diagnostic:\r\n" + diagnostics +
+                $"\r\n\r\nFull diagnostic log: {_robot.Logger.LogFilePath}";
         }
 
         private static string TruncateRobotBandLabel(string text, Font font, int columnWidth)
@@ -542,6 +558,27 @@ namespace RandySDR
             !clip.Starred && clip.SignalKind is not (SignalKind.DigitalVoice or SignalKind.DataBurst)
             && clip.Transcript.Length == 0 && (clip.Class is "CARRIER" or "TONE" or "NOISE")
             && clip.Status is not ("ai-queued" or "ai-queue-full" or "ai-failed" or "audio-unavailable");
+
+        private static string RobotClipStatus(ClipRow clip) =>
+            clip.Status switch
+            {
+                "decoded" => "Decoded",
+                "decoded-encrypted" => "Encrypted",
+                "decode-unavailable" => "WAV saved (no decoder)",
+                "decode-failed" => "Decode failed",
+                "decode-timeout" => "Timed out",
+                "decode-unsupported" => "Unsupported input",
+                "decode-no-result" => "No decode result",
+                "decode-partial-sync" => "Partial sync",
+                "decode-low-confidence" => "Skipped: low confidence",
+                "transcription-skipped" => clip.SignalKind switch
+                {
+                    SignalKind.DataBurst => "Skipped: burst",
+                    SignalKind.CarrierSpur => "Skipped: carrier",
+                    _ => "Skipped: non-voice"
+                },
+                _ => clip.Status
+            };
 
         private void RobotTick()
         {
@@ -623,9 +660,10 @@ namespace RandySDR
                         var item = new ListViewItem(new[]
                         {
                             "", c.StartUtc.ToLocalTime().ToString("HH:mm:ss"), (c.Hz / 1e6).ToString("0.0000"),
-                            (c.Starred ? "* " : "") + c.Class, c.DurationSec.ToString("0"), c.Status,
+                            (c.Starred ? "* " : "") + c.Class, c.DurationSec.ToString("0"), RobotClipStatus(c),
                             c.Category, c.Urgency.ToString(), TruncateRobotBandLabel(c.BandContext, _lstRobotClips.Font,
-                                _lstRobotClips.Columns[RobotBandColumn].Width), c.Transcript, c.SignalKind?.ToString() ?? "—"
+                                _lstRobotClips.Columns[RobotBandColumn].Width), c.Transcript, c.SignalKind?.ToString() ?? "—",
+                            c.DecodeSummary ?? "—"
                         }) { Tag = c.Id, ToolTipText = c.BandContext };
                         _lstRobotClips.Items.Add(item);
                         item.Checked = _markedClips.Contains(c.Id);

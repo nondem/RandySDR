@@ -1,4 +1,6 @@
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 // RobotLogger - centralized logging for robot scanning workflow
 // Provides thread-safe, circular buffer logging with file and in-memory storage
@@ -16,6 +18,11 @@ namespace RandySDR
     /// <summary>Thread-safe circular buffer for robot workflow logs.</summary>
     public sealed class RobotLogger : IDisposable
     {
+        private static readonly JsonSerializerOptions DiagnosticJsonOptions = new()
+        {
+            Converters = { new JsonStringEnumConverter() }
+        };
+        public const string SidecarDiagnosticSource = "SidecarDiagnostic";
         private const long MaxFileSizeBytes = 5 * 1024 * 1024;
         private const int RetainedArchives = 3;
 
@@ -118,6 +125,25 @@ namespace RandySDR
         public void LogInfo(string source, string message, string? details = null) => Log("INFO", source, message, details);
         public void LogWarn(string source, string message, string? details = null) => Log("WARN", source, message, details);
         public void LogError(string source, string message, string? details = null) => Log("ERROR", source, message, details);
+
+        public void LogSidecarDiagnostic(SidecarDiagnostic diagnostic) =>
+            Log("INFO", SidecarDiagnosticSource, $"Clip {diagnostic.ClipId?.ToString() ?? "unknown"}: {diagnostic.Outcome}",
+                JsonSerializer.Serialize(diagnostic, DiagnosticJsonOptions));
+
+        public SidecarDiagnostic? GetLastSidecarDiagnostic(long clipId)
+        {
+            lock (_gate)
+            {
+                for (int i = _entries.Count - 1; i >= 0; i--)
+                {
+                    RobotLogEntry entry = _entries[i];
+                    if (entry.Source != SidecarDiagnosticSource || entry.Details == null) continue;
+                    SidecarDiagnostic? diagnostic = JsonSerializer.Deserialize<SidecarDiagnostic>(entry.Details, DiagnosticJsonOptions);
+                    if (diagnostic?.ClipId == clipId) return diagnostic;
+                }
+            }
+            return null;
+        }
 
         /// <summary>Writes a debug message to the console (for development).</summary>
         public static void DebugWrite(string message) => System.Diagnostics.Debug.WriteLine(message);

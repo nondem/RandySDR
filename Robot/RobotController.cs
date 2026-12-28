@@ -7,11 +7,12 @@ namespace RandySDR
 {
     public sealed class RobotController : IDisposable
     {
-        private sealed record AiJob(long ClipId, string Path, double Hz, string Mode, long Key);
+        private sealed record AiJob(long ClipId, string Path, double Hz, string Mode, long Key, bool ManualOverride);
         private sealed record AnalysisItem(ClipResult? Clip, double Hz = 0, string? SkipReason = null);
 
         private readonly Func<double> _stepHz;
-        private readonly Func<ClipRow, CancellationToken, Task<string>> _transcribe;
+        private readonly Func<ClipRow, CancellationToken, Task<string>>? _transcribe;
+        private readonly IDigitalDecoder _digitalDecoder;
         private readonly ClipRecorder _recorder;
         private readonly BlockingCollection<AnalysisItem> _analysisQueue = new(new ConcurrentQueue<AnalysisItem>(), 500);
         private readonly AutoResetEvent _aiReady = new(false);
@@ -32,6 +33,7 @@ namespace RandySDR
         public RobotStore Store { get; }
         public WhisperTranscriber Whisper { get; }
         public OllamaClient Ollama { get; }
+        public IDigitalDecoder DigitalDecoder => _digitalDecoder;
         public ClipRecorder Recorder => _recorder;
         public string AiStatus { get; private set; } = "";
         public int AiBacklog => Store.PendingAiCount();
@@ -48,19 +50,24 @@ namespace RandySDR
 
         internal RobotController(RobotConfig config, RobotStore store, Func<double> stepHz,
             Func<string, CancellationToken, Task<string>>? transcribe)
+            : this(config, store, stepHz, transcribe, null)
+        {
+        }
+
+        internal RobotController(RobotConfig config, RobotStore store, Func<double> stepHz,
+            Func<string, CancellationToken, Task<string>>? transcribe, IDigitalDecoder? digitalDecoder)
         {
             Config = config;
             Store = store;
             _stepHz = stepHz;
+            Logger = new RobotLogger(config.ClipFolder, "robot-log.txt");
+            _digitalDecoder = digitalDecoder ?? new SidecarDecoderClient(() => Config, Logger.LogSidecarDiagnostic);
             Whisper = new WhisperTranscriber(() => Config);
-            _transcribe = transcribe != null
-                ? (clip, ct) => transcribe(clip.Path, ct)
-                : (clip, ct) => Whisper.TranscribeAsync(clip.Path, clip.SquelchTailStartSec, ct);
+            _transcribe = transcribe != null ? (clip, ct) => transcribe(clip.Path, ct) : null;
             Ollama = new OllamaClient(() => Config);
             _recorder = new ClipRecorder(() => Config.ClipFolder, () => Config.MaxClipSeconds, () => Config.MinFreeGb,
                 () => Config.SpeechEarlySkip, () => Config.SpeechEarlySkipSeconds,
                 preRollSeconds: () => Config.PreRollSeconds, confirmationSeconds: () => Config.ConfirmationSeconds);
-            Logger = new RobotLogger(config.ClipFolder, "robot-log.txt");
             _recorder.ClipCompleted += r =>
             {
                 if (!_analysisQueue.TryAdd(new AnalysisItem(r)))
@@ -319,9 +326,55 @@ namespace RandySDR
                 var options = new ClipAnalyzerOptions(Config.TriageMinSpeechSeconds, Config.TriageMinSpeechRatio, Config.TriageMaxCarrierRatio);
                 m = ClipAnalyzer.AnalyzeFile(r.Path, options);
             }
+            SignalClassificationResult? signalClassification = null;
+            if (!r.Deleted && (Config.Transcribe || DigitalDecoder.IsEnabled) && _transcribe is null && File.Exists(r.Path)
+                && (r.SignalKind is null or SignalKind.Unknown))
+            {
+                try { signalClassification = SignalClassifier.ClassifyFile(r.Path); }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or NotSupportedException)
+                {
+                    Logger.LogWarn("SignalClassifier", "Audio screening failed; allowing transcription",
+                        $"Clip: {Path.GetFileName(r.Path)}; {ex.Message}");
+                    signalClassification = null;
+                }
+            }
+            SignalKind? signalKind = r.SignalKind is null or SignalKind.Unknown
+                ? signalClassification?.Kind ?? r.SignalKind
+                : r.SignalKind;
+            bool classifierAllowsTranscription = signalClassification?.ShouldTranscribe
+                ?? WhisperTranscriber.ShouldTranscribe(signalKind);
+            bool whisperBlocked = !WhisperTranscriber.ShouldTranscribe(signalKind);
+            bool decoderConfigured = signalKind.HasValue
+                && signalKind.Value is (SignalKind.DigitalVoice or SignalKind.DataBurst)
+                && DigitalDecoder.CanDecode(signalKind.Value);
+            bool lowConfidence = !r.Deleted && decoderConfigured && File.Exists(r.Path)
+                && IsBelowDecoderConfidence(signalClassification?.Confidence);
+            bool decoderWork = !r.Deleted && decoderConfigured && File.Exists(r.Path) && !lowConfidence;
+            bool gateSkipped = !r.Deleted && Config.Transcribe && whisperBlocked;
+            string? decodeSummary = r.DecodeSummary;
+            if (whisperBlocked && string.IsNullOrWhiteSpace(decodeSummary))
+                decodeSummary = lowConfidence
+                    ? LowConfidenceSummary(signalClassification!.Confidence, Config.DigitalDecoderMinConfidence)
+                    : SignalSkipSummary(signalKind, decoderWork, decoderConfigured, File.Exists(r.Path));
             bool screened = r.EndReason.StartsWith("screened-", StringComparison.Ordinal);
-            bool transcribe = !r.Deleted && Config.Transcribe;
-            long id = Store.InsertClip(r, m, key, transcribe);
+            bool transcribe = !r.Deleted && Config.Transcribe && (_transcribe != null || classifierAllowsTranscription)
+                && !whisperBlocked;
+            bool queueAi = transcribe || decoderWork;
+            string? gateStatus = !r.Deleted && whisperBlocked && !decoderWork
+                && signalKind is (SignalKind.DigitalVoice or SignalKind.DataBurst)
+                    ? (lowConfidence ? "decode-low-confidence" : File.Exists(r.Path) ? "decode-unavailable" : "decode-unsupported")
+                    : gateSkipped && !decoderWork ? "transcription-skipped" : null;
+            long id = Store.InsertClip(r, m, key, queueAi, signalClassification);
+            if (signalKind != null || decodeSummary != null || gateStatus != null)
+                Store.SetDecodeMetadata(id, signalKind, decodeSummary, gateStatus);
+            if (gateStatus is "decode-unavailable" or "decode-unsupported" or "decode-low-confidence")
+                LogSkippedDigitalDecode(id, signalKind!.Value, r.Path, signalClassification?.Kind,
+                    signalClassification?.Confidence, r.DurationSec,
+                    gateStatus == "decode-low-confidence" ? "LowConfidence"
+                        : gateStatus == "decode-unavailable" ? "NotConfigured" : "UnsupportedInput",
+                    gateStatus == "decode-low-confidence" ? decodeSummary!
+                        : gateStatus == "decode-unavailable" ? "No decoder route configured for this signal kind."
+                        : "The WAV clip is unavailable.");
 
             if (m != null)
             {
@@ -353,14 +406,20 @@ namespace RandySDR
             {
                 Logger.LogInfo("ScreenerBot", $"Filtered {r.Info.Hz / 1e6:F4} MHz", r.EndReason);
             }
-            if (transcribe)
+            if (queueAi)
             {
                 _aiReady.Set();
-                Logger.LogInfo("RobotController", $"Queued for transcription", $"Clip ID: {id}, Class: {m?.Class}");
+                Logger.LogInfo("RobotController", transcribe ? "Queued for transcription" : "Queued for digital decode",
+                    $"Clip ID: {id}, Class: {m?.Class}, Signal: {signalKind}");
             }
-            else if (!screened)
+            if (gateSkipped)
             {
-                if (voiceish && !Config.Transcribe) Store.SetStatus(id, "transcription-disabled");
+                Logger.LogInfo("SignalClassifier", "Skipped Whisper for suspected non-voice audio",
+                    $"Clip ID: {id}, Signal: {signalKind}, Confidence: {signalClassification?.Confidence:P0}");
+            }
+            else if (!queueAi && !screened)
+            {
+                if (voiceish && !Config.Transcribe && gateStatus == null) Store.SetStatus(id, "transcription-disabled");
                 if (m != null && m.Class != ClipClass.Voice)
                 {
                     EvaluateLockout(key, r.Info.Hz);
@@ -369,6 +428,67 @@ namespace RandySDR
             }
             
             Changed?.Invoke();
+        }
+
+        private static string SignalSkipSummary(
+            SignalKind? kind, bool decoderQueued = false, bool decoderConfigured = false, bool inputAvailable = true) => kind switch
+        {
+            SignalKind.DigitalVoice => decoderQueued ? "Digital voice (decoder queued)"
+                : !inputAvailable ? "UnsupportedInput: digital voice WAV is unavailable."
+                : !decoderConfigured ? "Digital voice (WAV saved; no decoder configured)"
+                : "Digital voice (un-decoded)",
+            SignalKind.DataBurst => decoderQueued ? "Data burst (decoder queued)"
+                : !inputAvailable ? "UnsupportedInput: data-burst WAV is unavailable."
+                : !decoderConfigured ? "Data burst (WAV saved; no decoder configured)"
+                : "Data burst (un-decoded)",
+            SignalKind.CarrierSpur => "Suspected carrier spur (skipped Whisper)",
+            _ => "Suspected non-voice signal (skipped Whisper)"
+        };
+
+        private bool IsBelowDecoderConfidence(double? confidence)
+        {
+            double threshold = Config.DigitalDecoderMinConfidence;
+            if (!double.IsFinite(threshold) || threshold is < 0 or > 1)
+                throw new InvalidOperationException("Digital decoder minimum confidence must be between 0 and 1.");
+            return confidence is double value && value < threshold;
+        }
+
+        private static string LowConfidenceSummary(double confidence, double threshold) =>
+            $"Low classifier confidence ({confidence:P0} < {threshold:P0}); decoder skipped. Re-run AI to override.";
+
+        private void LogSkippedDigitalDecode(long clipId, SignalKind kind, string path,
+            SignalKind? classifierKind, double? confidence, double durationSeconds, string outcome, string reason)
+        {
+            SidecarDiagnostic diagnostic = DigitalDecoder is SidecarDecoderClient sidecar
+                ? sidecar.DescribeSkipped(clipId, kind, path, outcome, reason)
+                : new SidecarDiagnostic { ClipId = clipId, SignalKind = kind, InputPath = path, Outcome = outcome, Reason = reason };
+            diagnostic.ClassifierSignalKind = classifierKind;
+            diagnostic.SignalClassifierConfidence = confidence;
+            diagnostic.ClipDurationSeconds = durationSeconds;
+            Logger.LogSidecarDiagnostic(diagnostic);
+        }
+
+        private static string FormatDigitalDecodeSummary(DigitalDecodeResult result)
+        {
+            bool partial = result.Quality is DigitalDecodeQuality.PartialSync or DigitalDecodeQuality.NoDecode;
+            var details = new List<string> { result.Protocol.ToString(),
+                partial ? (result.Quality == DigitalDecodeQuality.PartialSync ? "Partial sync" : "No decode")
+                    : result.IsEncrypted ? "Encrypted" : "Clear" };
+            if (partial)
+            {
+                if (!string.IsNullOrWhiteSpace(result.Summary)) details.Add(result.Summary.Trim());
+                return string.Join(" | ", details);
+            }
+            if (!string.IsNullOrWhiteSpace(result.ColorCodeOrNac))
+            {
+                string label = result.Protocol == DigitalProtocol.DMR ? "Color Code "
+                    : result.Protocol == DigitalProtocol.P25 ? "NAC " : "Color Code/NAC ";
+                details.Add(label + result.ColorCodeOrNac.Trim());
+            }
+            if (result.Slot is int slot) details.Add("Slot " + slot);
+            if (!string.IsNullOrWhiteSpace(result.TalkgroupOrId)) details.Add("ID " + result.TalkgroupOrId.Trim());
+            if (!string.IsNullOrWhiteSpace(result.Summary)) details.Add(result.Summary.Trim());
+            return string.Join(" | ", details);
         }
 
         private void AiLoop()
@@ -380,7 +500,7 @@ namespace RandySDR
                 {
                     try
                     {
-                        (ClipRow Clip, int Attempts)? pending;
+                        (ClipRow Clip, int Attempts, bool ManualOverride)? pending;
                         lock (_aiSchedulingGate)
                         {
                             pending = Store.NextAiClip(DateTime.UtcNow);
@@ -391,8 +511,8 @@ namespace RandySDR
                             WaitHandle.WaitAny(new[] { _aiReady, _cts.Token.WaitHandle }, TimeSpan.FromSeconds(5));
                             continue;
                         }
-                        var (clip, attempts) = pending.Value;
-                        var job = new AiJob(clip.Id, clip.Path, clip.Hz, clip.Mode, clip.Key);
+                        var (clip, attempts, manualOverride) = pending.Value;
+                        var job = new AiJob(clip.Id, clip.Path, clip.Hz, clip.Mode, clip.Key, manualOverride);
                         try
                         {
                             RunAi(job, _cts.Token).GetAwaiter().GetResult();
@@ -435,12 +555,153 @@ namespace RandySDR
                     $"Clip ID: {job.ClipId}, Exists: {File.Exists(job.Path)}");
                 return;
             }
-            if (!File.Exists(job.Path)) throw new FileNotFoundException("Clip audio is unavailable.", job.Path);
-
             var fileName = Path.GetFileName(job.Path);
+            SignalKind? kind = clipInfo.SignalKind;
+            string? decodeSummary = clipInfo.DecodeSummary;
+            if (!File.Exists(job.Path))
+            {
+                if (!WhisperTranscriber.ShouldTranscribe(kind))
+                {
+                    Store.SetDecodeMetadata(job.ClipId, kind,
+                        "UnsupportedInput: the retained WAV clip is unavailable.", "decode-unsupported");
+                    Logger.LogWarn("SidecarDecoderClient", "Digital decode skipped; WAV clip is unavailable",
+                        $"Clip ID: {job.ClipId}; {job.Path}");
+                    if (kind is SignalKind.DigitalVoice or SignalKind.DataBurst)
+                        LogSkippedDigitalDecode(job.ClipId, kind.Value, job.Path, clipInfo.ClassifierSignalKind,
+                            clipInfo.SignalClassifierConfidence, clipInfo.DurationSec, "UnsupportedInput",
+                            "The WAV clip is unavailable.");
+                    return;
+                }
+                throw new FileNotFoundException("Clip audio is unavailable.", job.Path);
+            }
+
+            if (_transcribe is null && (kind is null or SignalKind.Unknown))
+            {
+                var classification = SignalClassifier.ClassifyFile(job.Path);
+                kind = classification.Kind;
+                Store.SetSignalClassification(job.ClipId, classification);
+                clipInfo = clipInfo with { ClassifierSignalKind = classification.Kind, SignalClassifierConfidence = classification.Confidence };
+                if (!WhisperTranscriber.ShouldTranscribe(kind) && string.IsNullOrWhiteSpace(decodeSummary))
+                {
+                    bool decoderConfigured = kind.HasValue
+                        && kind.Value is (SignalKind.DigitalVoice or SignalKind.DataBurst)
+                        && DigitalDecoder.CanDecode(kind.Value);
+                    decodeSummary = SignalSkipSummary(kind, decoderConfigured, decoderConfigured);
+                }
+                Store.SetDecodeMetadata(job.ClipId, kind, decodeSummary);
+            }
+            if (!WhisperTranscriber.ShouldTranscribe(kind))
+            {
+                if (kind is (SignalKind.DigitalVoice or SignalKind.DataBurst) && !job.ManualOverride
+                    && DigitalDecoder.CanDecode(kind.Value)
+                    && IsBelowDecoderConfidence(clipInfo.ClassifierSignalKind == kind
+                        ? clipInfo.SignalClassifierConfidence : null))
+                {
+                    string summary = LowConfidenceSummary(clipInfo.SignalClassifierConfidence!.Value,
+                        Config.DigitalDecoderMinConfidence);
+                    Store.SetDecodeMetadata(job.ClipId, kind, summary, "decode-low-confidence");
+                    LogSkippedDigitalDecode(job.ClipId, kind.Value, job.Path, clipInfo.ClassifierSignalKind,
+                        clipInfo.SignalClassifierConfidence, clipInfo.DurationSec, "LowConfidence", summary);
+                    AiStatus = "Digital decode skipped: low classifier confidence";
+                    return;
+                }
+                if (kind is (SignalKind.DigitalVoice or SignalKind.DataBurst) && DigitalDecoder.CanDecode(kind.Value))
+                {
+                    DigitalDecodeResult? result;
+                    try
+                    {
+                        var context = new DigitalDecodeContext(job.ClipId, clipInfo.ClassifierSignalKind,
+                            clipInfo.SignalClassifierConfidence, clipInfo.DurationSec);
+                        result = await DigitalDecoder.DecodeAsync(job.Path, kind.Value, context, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (DigitalDecoderException ex)
+                    {
+                        string status = ex.Failure switch
+                        {
+                            DigitalDecodeFailure.NotConfigured => "decode-unavailable",
+                            DigitalDecodeFailure.TimedOut => "decode-timeout",
+                            DigitalDecodeFailure.UnsupportedInput => "decode-unsupported",
+                            _ => "decode-failed"
+                        };
+                        Store.SetDecodeMetadata(job.ClipId, kind,
+                            $"{ex.Failure}: {ex.Message}", status);
+                        if (ex.Failure != DigitalDecodeFailure.NotConfigured)
+                            Logger.LogWarn("SidecarDecoderClient", $"Digital decode {ex.Failure}",
+                                $"Clip ID: {job.ClipId}; {ex.Message}");
+                        AiStatus = $"Digital decode {ex.Failure}";
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Store.SetDecodeMetadata(job.ClipId, kind,
+                            $"Decode failed: {ex.Message}", "decode-failed");
+                        throw;
+                    }
+                    if (result != null)
+                    {
+                        string decodedSummary = FormatDigitalDecodeSummary(result);
+                        bool hasDecode = result.Quality == DigitalDecodeQuality.Decoded
+                            || result.Quality == null && (result.Protocol != DigitalProtocol.Unknown
+                                || !string.IsNullOrWhiteSpace(result.ColorCodeOrNac) || result.Slot != null
+                                || !string.IsNullOrWhiteSpace(result.TalkgroupOrId) || result.IsEncrypted);
+                        SignalKind decodedKind = !hasDecode ? kind.Value : result.Protocol switch
+                        {
+                            DigitalProtocol.POCSAG or DigitalProtocol.FLEX or DigitalProtocol.AFSK or DigitalProtocol.DTMF
+                                => SignalKind.DataBurst,
+                            DigitalProtocol.DMR or DigitalProtocol.P25 or DigitalProtocol.NXDN or DigitalProtocol.YSF
+                                => SignalKind.DigitalVoice,
+                            _ => kind.Value
+                        };
+                        string status = result.Quality == DigitalDecodeQuality.PartialSync ? "decode-partial-sync"
+                            : !hasDecode ? "decode-no-result"
+                            : result.IsEncrypted ? "decoded-encrypted" : "decoded";
+                        Store.SetDecodeMetadata(job.ClipId, decodedKind, decodedSummary, status);
+                        Logger.LogInfo("SidecarDecoderClient", hasDecode && result.IsEncrypted ? "Encrypted signal identified"
+                            : hasDecode ? "Digital decode completed" : "No digital frame sync identified",
+                            $"Clip ID: {job.ClipId}; {decodedSummary}");
+                        AiStatus = hasDecode && result.IsEncrypted ? "Encrypted digital signal identified"
+                            : hasDecode ? "Digital decode complete" : "No digital frame sync identified";
+                    }
+                    else
+                    {
+                        Store.SetDecodeMetadata(job.ClipId, kind, "Decoder returned no result for this clip.", "decode-no-result");
+                    }
+                }
+                else
+                {
+                    bool digital = kind is SignalKind.DigitalVoice or SignalKind.DataBurst;
+                    string summary = digital
+                        ? SignalSkipSummary(kind, false, decoderConfigured: false)
+                        : decodeSummary ?? SignalSkipSummary(kind);
+                    Store.SetDecodeMetadata(job.ClipId, kind, summary,
+                        digital ? "decode-unavailable" : "transcription-skipped");
+                    if (digital)
+                    {
+                        AiStatus = "Digital decoder not configured";
+                        LogSkippedDigitalDecode(job.ClipId, kind!.Value, job.Path, clipInfo.ClassifierSignalKind,
+                            clipInfo.SignalClassifierConfidence, clipInfo.DurationSec, "NotConfigured",
+                            "No decoder route configured for this signal kind.");
+                    }
+                }
+                Logger.LogInfo("SignalClassifier", "Skipped Whisper for non-analog signal",
+                    $"Clip ID: {job.ClipId}, Signal: {kind}");
+                return;
+            }
             Logger.LogInfo("WhisperTranscriber", $"Starting transcription", $"{fileName} ({job.Hz / 1e6:F3} MHz)");
             
-            string text = await _transcribe(clipInfo, ct);
+            WhisperTranscriptionResult? transcription = null;
+            string text;
+            if (_transcribe is null)
+            {
+                transcription = await Whisper.TranscribeWithDiagnosticsAsync(
+                    clipInfo.Path, clipInfo.SquelchTailStartSec, kind, ct);
+                text = transcription.Text;
+            }
+            else text = await _transcribe(clipInfo, ct);
             AiStatus = Whisper.Status;
             if (Store.GetClip(job.ClipId) is not { Deleted: false } current) return;
             if (text.Length == 0 && current.Transcript.Length > 0)
@@ -449,8 +710,10 @@ namespace RandySDR
                 Logger.LogInfo("WhisperTranscriber", "Kept existing transcript", $"Clip ID: {job.ClipId}; new output was empty");
                 return;
             }
-            if (text.Length > 0 && (TranscriptJunkClassifier.IsJunk(text, clipInfo.DurationSec, Config)
-                || WhisperTranscriber.IsRepetitiveLoop(text)))
+            double durationSeconds = transcription?.DurationSeconds ?? clipInfo.DurationSec;
+            double? voicedRatio = transcription?.VoicedRatio ?? clipInfo.SpeechRatio;
+            if (WhisperTranscriber.IsJunkTranscript(text, durationSeconds, voicedRatio,
+                transcription?.NoSpeechProbability, transcription?.AverageProbability, Config))
             {
                 if (Store.SetRejectedTranscript(job.ClipId, text))
                 {

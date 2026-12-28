@@ -11,8 +11,18 @@ namespace RandySDR
 
         public SpeechSkipDetector(int sampleRate)
         {
+            if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
             _sampleRate = sampleRate;
             _window = new float[sampleRate * 2];
+        }
+
+        public static double MeasureVoicedRatio(float[] samples, int sampleRate)
+        {
+            ArgumentNullException.ThrowIfNull(samples);
+            if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
+            if (samples.Any(sample => !float.IsFinite(sample)))
+                throw new InvalidDataException("Audio contains a non-finite sample.");
+            return ClipAnalyzer.Analyze(samples, sampleRate).SpeechRatio;
         }
 
         public void Add(float[] samples)

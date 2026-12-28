@@ -53,6 +53,31 @@ namespace RandySDR
             new[] { "thank you", "thanks for watching", "thank you for watching", "subscribe",
                 "please like", "subtitles by", "amara org", "www" };
         public double WhisperFillerMaxSeconds { get; set; } = 4;
+        public string DigitalDecoderExecutablePath { get; set; } = "";
+        public string DsdFmeExecutablePath { get; set; } = "";
+        public string MultimonNgExecutablePath { get; set; } = "";
+        public SidecarProfile SidecarProfile { get; set; } = global::RandySDR.SidecarProfile.Custom;
+        /// <summary>Default route arguments; DSD-FME also supports the {sampleRate} WAV-rate token.</summary>
+        public string DigitalDecoderArguments { get; set; } = "{clipPath}";
+        public int DigitalDecoderTimeoutSeconds { get; set; } = 30;
+        public double DigitalDecoderMinConfidence { get; set; } = 0.67;
+
+        public static string? ValidateDigitalDecoderSettings(
+            string executablePath, SidecarProfile profile, string arguments, int timeoutSeconds)
+        {
+            if (string.IsNullOrWhiteSpace(executablePath)) return null;
+            if (!Enum.IsDefined(profile)) return "Choose a supported decoder profile.";
+            if (!File.Exists(executablePath.Trim())) return "The configured digital decoder executable does not exist.";
+            if (timeoutSeconds is < 1 or > 600) return "Digital decoder timeout must be between 1 and 600 seconds.";
+            if (string.IsNullOrWhiteSpace(arguments))
+                return "Decoder arguments must include the {clipPath} token.";
+            IReadOnlyList<string> tokens;
+            try { tokens = SidecarDecoderClient.TokenizeArguments(arguments); }
+            catch (FormatException) { return "Decoder argument template has an unmatched quote."; }
+            if (!tokens.Any(token => token.Contains("{clipPath}", StringComparison.Ordinal)))
+                return "Decoder arguments must include the {clipPath} token.";
+            return null;
+        }
 
         public static string DataDirectory => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RandySDR");

@@ -23,9 +23,18 @@ namespace RandySDR
     {
         private readonly RobotController _robot;
         private readonly TextBox _url = new(), _folder = new(), _whisperPrompt = new(), _extraPrompt = new(), _fillerPhrases = new();
-        private readonly ComboBox _model = new(), _whisperModel = new(), _keepAlive = new();
+        private readonly TextBox _decoderExecutable = new(), _decoderArguments = new(),
+            _dsdFmeExecutable = new(), _multimonExecutable = new();
+        private readonly TextBox _decoderRoutePreview = new()
+        {
+            Name = "decoderRoutePreview", Multiline = true, ReadOnly = true, Height = 115, ScrollBars = ScrollBars.Both
+        };
+        private readonly ComboBox _model = new(), _whisperModel = new(), _keepAlive = new(), _decoderProfile = new();
+        private readonly Label _decoderStatus = new() { AutoSize = true, ForeColor = Color.Gray };
         private readonly TextBox _language = new();
         private readonly NumericUpDown _temp = Num(2, 0, 2, 0.1m), _ctx = Num(0, 512, 131072, 512), _timeout = Num(0, 5, 600, 5);
+        private readonly NumericUpDown _decoderTimeout = Num(0, 1, 600, 1);
+        private readonly NumericUpDown _decoderMinConfidence = Num(2, 0, 1, 0.01m);
         private readonly NumericUpDown _noSpeech = Num(2, 0, 1, 0.05m), _threads = Num(0, 0, 64, 1);
         private readonly NumericUpDown _fillerMaxSeconds = Num(1, 0, 60, 0.5m);
         private readonly NumericUpDown _voiceDays = Num(0, 1, 3650, 1), _junkDays = Num(0, 1, 3650, 1);
@@ -38,6 +47,7 @@ namespace RandySDR
         private readonly CheckBox _think = new() { Text = "Let the model \"think\" first (slower; for reasoning models)", AutoSize = true };
         private readonly Label _ollamaStatus = new() { AutoSize = true, ForeColor = Color.Gray };
         private CancellationTokenSource? _refreshCts;
+        private bool _loadingDecoderSettings;
         
         // Log viewer controls
         private TextBox? _logViewer;
@@ -61,6 +71,7 @@ namespace RandySDR
             var tabs = new TabControl { Dock = DockStyle.Fill };
             tabs.TabPages.Add(OllamaPage());
             tabs.TabPages.Add(WhisperPage());
+            tabs.TabPages.Add(DigitalDecoderPage());
             tabs.TabPages.Add(RecordingPage());
             tabs.TabPages.Add(TriagePage());
             tabs.TabPages.Add(LogsPage());
@@ -171,6 +182,115 @@ namespace RandySDR
             Row(g, "Vocabulary hint", _whisperPrompt, "Optional call signs, place names, or 10-codes to bias recognition.");
             page.Controls.Add(g);
             return page;
+        }
+
+        private TabPage DigitalDecoderPage()
+        {
+            var page = new TabPage("Digital decoder");
+            var g = Grid();
+            _decoderProfile.DropDownStyle = ComboBoxStyle.DropDownList;
+            _decoderProfile.Items.AddRange(Enum.GetNames<SidecarProfile>().Cast<object>().ToArray());
+            _decoderProfile.SelectedIndexChanged += (_, _) =>
+            {
+                if (!_loadingDecoderSettings && Enum.TryParse(_decoderProfile.Text, out SidecarProfile profile))
+                    _decoderArguments.Text = SidecarDecoderClient.GetPresetArguments(profile);
+                UpdateDecoderStatus();
+            };
+            Row(g, "Default profile", _decoderProfile,
+                "Only applies to the default executable. DSD-FME accepts mono 48/96 kHz; Multimon-NG resamples mono WAV to 22.05 kHz.");
+            Row(g, "Default executable", ExecutablePicker(_decoderExecutable),
+                "Optional default profile path. Blank disables this route. Arguments are passed directly without a shell.");
+            Row(g, "DSD-FME route", ExecutablePicker(_dsdFmeExecutable),
+                "Optional dedicated digital-voice route; takes priority for DigitalVoice clips.");
+            Row(g, "Multimon-NG route", ExecutablePicker(_multimonExecutable),
+                "Optional dedicated data-burst route; takes priority for DataBurst clips.");
+            _decoderArguments.Multiline = true;
+            _decoderArguments.Height = 54;
+            _decoderArguments.ScrollBars = ScrollBars.Vertical;
+            Row(g, "Default arguments", _decoderArguments,
+                "Only the default executable uses these arguments. {clipPath} is the input WAV; DSD-FME also supports {sampleRate} (48000 or 96000).");
+            Row(g, "Timeout (seconds)", _decoderTimeout, "Runs on the AI worker; scanner and SDR audio reads remain independent.");
+            Row(g, "Minimum confidence", _decoderMinConfidence,
+                "Automatic digital decoding requires this classifier confidence. Unknown confidence is allowed; Re-run AI overrides the threshold.");
+            Row(g, "Decoder status", _decoderStatus);
+            Row(g, "Active commands", _decoderRoutePreview,
+                "Each argument is shown separately. Placeholders are resolved per clip; Multimon-NG receives a temporary WAV. The Inspector log shows actual arguments.");
+            _decoderExecutable.TextChanged += (_, _) => UpdateDecoderStatus();
+            _dsdFmeExecutable.TextChanged += (_, _) => UpdateDecoderStatus();
+            _multimonExecutable.TextChanged += (_, _) => UpdateDecoderStatus();
+            _decoderArguments.TextChanged += (_, _) => UpdateDecoderStatus();
+            page.Controls.Add(g);
+            return page;
+        }
+
+        private Control ExecutablePicker(TextBox executable)
+        {
+            var browse = new Button { Text = "Browse...", AutoSize = true };
+            browse.Click += (_, _) =>
+            {
+                using var dialog = new OpenFileDialog
+                {
+                    CheckFileExists = true,
+                    Filter = "Programs (*.exe)|*.exe|All files (*.*)|*.*",
+                    Title = "Select digital decoder executable"
+                };
+                if (dialog.ShowDialog(this) == DialogResult.OK) executable.Text = dialog.FileName;
+            };
+            var row = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            executable.Dock = DockStyle.Fill;
+            row.Controls.Add(executable, 0, 0);
+            row.Controls.Add(browse, 1, 0);
+            return row;
+        }
+
+        private void UpdateDecoderStatus()
+        {
+            if (!Enum.TryParse(_decoderProfile.Text, out SidecarProfile profile))
+            {
+                _decoderStatus.Text = "Select a default profile.";
+                return;
+            }
+            var config = new RobotConfig
+            {
+                SidecarProfile = profile,
+                DigitalDecoderExecutablePath = _decoderExecutable.Text.Trim(),
+                DsdFmeExecutablePath = _dsdFmeExecutable.Text.Trim(),
+                MultimonNgExecutablePath = _multimonExecutable.Text.Trim(),
+                DigitalDecoderArguments = _decoderArguments.Text
+            };
+            string Describe(SignalKind kind)
+            {
+                SidecarProfile? selected = SidecarDecoderClient.ResolveProfile(config, kind);
+                if (selected == null) return $"{kind}: not configured";
+                bool dedicated = kind == SignalKind.DigitalVoice
+                    ? !string.IsNullOrWhiteSpace(config.DsdFmeExecutablePath)
+                    : !string.IsNullOrWhiteSpace(config.MultimonNgExecutablePath);
+                string path = dedicated
+                    ? kind == SignalKind.DigitalVoice ? config.DsdFmeExecutablePath : config.MultimonNgExecutablePath
+                    : config.DigitalDecoderExecutablePath;
+                return $"{kind}: {selected} ({(dedicated ? "dedicated preset" : "default arguments")})"
+                    + (File.Exists(path) ? "" : " - executable missing");
+            }
+            _decoderStatus.Text = Describe(SignalKind.DigitalVoice) + "\r\n" + Describe(SignalKind.DataBurst)
+                + "\r\nCarrierSpur: skipped (no decoder)";
+            string Preview(SignalKind kind)
+            {
+                try
+                {
+                    SidecarRoute? route = SidecarDecoderClient.ResolveRoute(config, kind);
+                    return route == null ? $"{kind}: not configured"
+                        : $"{kind} - {route.Profile} ({(route.IsFallback ? "default" : "dedicated")}):\r\n" +
+                          $"  executable: {route.ExecutablePath}\r\n" +
+                          $"  arguments: {System.Text.Json.JsonSerializer.Serialize(route.Arguments)}";
+                }
+                catch (Exception ex) when (ex is FormatException or ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    return $"{kind}: invalid command - {ex.Message}";
+                }
+            }
+            _decoderRoutePreview.Text = Preview(SignalKind.DigitalVoice) + "\r\n" + Preview(SignalKind.DataBurst);
         }
 
         private TabPage RecordingPage()
@@ -605,6 +725,17 @@ namespace RandySDR
             _whisperPrompt.Text = c.WhisperPrompt;
             _fillerPhrases.Lines = c.WhisperShortClipFillerPhrases;
             _fillerMaxSeconds.Value = Clamp(_fillerMaxSeconds, (decimal)c.WhisperFillerMaxSeconds);
+            _decoderExecutable.Text = c.DigitalDecoderExecutablePath;
+            _dsdFmeExecutable.Text = c.DsdFmeExecutablePath;
+            _multimonExecutable.Text = c.MultimonNgExecutablePath;
+            _loadingDecoderSettings = true;
+            _decoderProfile.SelectedItem = Enum.GetName(c.SidecarProfile);
+            if (_decoderProfile.SelectedIndex < 0) _decoderProfile.SelectedItem = nameof(SidecarProfile.Custom);
+            _decoderArguments.Text = c.DigitalDecoderArguments;
+            _loadingDecoderSettings = false;
+            UpdateDecoderStatus();
+            _decoderTimeout.Value = Clamp(_decoderTimeout, c.DigitalDecoderTimeoutSeconds);
+            _decoderMinConfidence.Value = Clamp(_decoderMinConfidence, (decimal)c.DigitalDecoderMinConfidence);
             _folder.Text = c.ClipFolder;
             _voiceDays.Value = Clamp(_voiceDays, c.VoiceRetentionDays);
             _junkDays.Value = Clamp(_junkDays, c.CarrierRetentionDays);
@@ -646,6 +777,34 @@ namespace RandySDR
                 MessageBox.Show(this, "Maximum carrier ratio cannot exceed minimum voice ratio.", "Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return false;
             }
+            if (!Enum.TryParse(_decoderProfile.Text, out SidecarProfile decoderProfile))
+            {
+                MessageBox.Show(this, "Choose a supported digital decoder profile.", "Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            string? decoderValidation = RobotConfig.ValidateDigitalDecoderSettings(
+                _decoderExecutable.Text.Trim(), decoderProfile, _decoderArguments.Text, (int)_decoderTimeout.Value);
+            if (decoderValidation != null)
+            {
+                MessageBox.Show(this, decoderValidation, "Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            string? dsdValidation = RobotConfig.ValidateDigitalDecoderSettings(
+                _dsdFmeExecutable.Text.Trim(), SidecarProfile.DsdFme,
+                SidecarDecoderClient.GetPresetArguments(SidecarProfile.DsdFme), (int)_decoderTimeout.Value);
+            if (dsdValidation != null)
+            {
+                MessageBox.Show(this, dsdValidation, "Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            string? multimonValidation = RobotConfig.ValidateDigitalDecoderSettings(
+                _multimonExecutable.Text.Trim(), SidecarProfile.MultimonNg,
+                SidecarDecoderClient.GetPresetArguments(SidecarProfile.MultimonNg), (int)_decoderTimeout.Value);
+            if (multimonValidation != null)
+            {
+                MessageBox.Show(this, multimonValidation, "Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
             var c = _robot.Config;
             c.OllamaUrl = _url.Text.Trim().Length > 0 ? _url.Text.Trim() : "http://localhost:11434";
             c.OllamaModel = _model.Text.Trim();
@@ -663,6 +822,13 @@ namespace RandySDR
             c.WhisperShortClipFillerPhrases = _fillerPhrases.Lines
                 .Select(line => line.Trim()).Where(line => line.Length > 0).ToArray();
             c.WhisperFillerMaxSeconds = (double)_fillerMaxSeconds.Value;
+            c.DigitalDecoderExecutablePath = _decoderExecutable.Text.Trim();
+            c.DsdFmeExecutablePath = _dsdFmeExecutable.Text.Trim();
+            c.MultimonNgExecutablePath = _multimonExecutable.Text.Trim();
+            c.SidecarProfile = decoderProfile;
+            c.DigitalDecoderArguments = _decoderArguments.Text;
+            c.DigitalDecoderTimeoutSeconds = (int)_decoderTimeout.Value;
+            c.DigitalDecoderMinConfidence = (double)_decoderMinConfidence.Value;
             if (_folder.Text.Trim().Length > 0) c.ClipFolder = _folder.Text.Trim();
             c.VoiceRetentionDays = (int)_voiceDays.Value;
             c.CarrierRetentionDays = (int)_junkDays.Value;
