@@ -11,6 +11,7 @@ namespace RandySDR
         private Panel _scanRegion = null!, _manualRegion = null!;
         private Panel _radioViewport = null!;
         private TabPage _scanRadioPage = null!;
+        private TabPage? _lockoutsPage;
         private TabControl _scanControls = null!;
         private TableLayoutPanel _scanGrid = null!;
         private TableLayoutPanel _manualGrid = null!;
@@ -270,19 +271,27 @@ namespace RandySDR
             _scanControls = new TabControl { Dock = DockStyle.Fill, Name = "scanControls" };
             _scanRadioPage = new TabPage("Radio") { BackColor = CardGroupBox.CardColor };
             _scanControls.TabPages.Add(_scanRadioPage);
-            AddCardTab(_scanControls, "Scan Manager", _cardScanManager, 600, 500);
-            AddCardsTab(_scanControls, "Detection & Behaviour", 600, (_cardDetect, 270), (_cardBehave, 220));
-            AddCardTab(_scanControls, "Lockouts", _cardLock, 600, 250);
+            AddScanSetupTab();
+            AddLockoutsTab();
             _scanResults = new TabControl { Dock = DockStyle.Fill, Name = "scanResults" };
-            AddCardTab(_scanResults, "Hits / Log", _cardLog, 600, 260);
-            AddCardTab(_scanResults, "Activity", _cardGraph, 600, 320);
+            AddCardTab(_scanResults, "Hits / Log", _cardLog, 600, 160);
+            AddCardTab(_scanResults, "Activity", _cardGraph, 600, 220);
             _scanGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2 };
             _scanGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
             _scanGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
-            _scanGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            _scanGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            _scanGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 62));
+            _scanGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 38));
             _scanGrid.ClientSizeChanged += (_, _) =>
             {
+                // The controls column stops growing on wide screens so the clip list gets the extra room.
+                var controls = _scanGrid.ColumnStyles[0];
+                float width = Math.Min(_scanGrid.ClientSize.Width * 0.42f, 740f * DeviceDpi / 96);
+                if (width <= 0) return;
+                _scanGrid.SuspendLayout();
+                controls.Width = width;
+                controls.SizeType = SizeType.Absolute;
+                _scanGrid.ColumnStyles[1].Width = 100;
+                _scanGrid.ResumeLayout(true);
                 var row = _scanGrid.RowStyles[1];
                 if (row.SizeType != SizeType.Absolute || row.Height == 0) return;
                 int maximum = Math.Max(1, _scanGrid.ClientSize.Height - 200 * DeviceDpi / 96);
@@ -335,30 +344,74 @@ namespace RandySDR
             tabs.TabPages.Add(page);
         }
 
-        private static void AddCardsTab(TabControl tabs, string title, int minimumWidth,
-            params (CardGroupBox Card, int MinimumHeight)[] cards)
+        /// <summary>Scan manager beside detection and behaviour when there is room, stacked otherwise.</summary>
+        private void AddScanSetupTab()
         {
-            var page = new TabPage(title) { BackColor = CardGroupBox.CardColor };
+            var page = new TabPage("Scan") { BackColor = CardGroupBox.CardColor };
             var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
-            foreach (var (card, _) in cards) viewport.Controls.Add(card);
-            void ResizeCards()
+            viewport.Controls.AddRange(new Control[] { _cardScanManager, _cardDetect, _cardBehave });
+            static int ContentHeight(CardGroupBox card, int width) =>
+                card.Controls[0].GetPreferredSize(new Size(width - card.Padding.Horizontal, 0)).Height
+                    + card.HeaderHeight + card.Padding.Vertical;
+            void Arrange()
             {
-                int width = Math.Max(minimumWidth, viewport.ClientSize.Width - SystemInformation.VerticalScrollBarWidth);
-                int top = 0;
-                foreach (var (card, minimumHeight) in cards)
+                int width = Math.Max(360 * DeviceDpi / 96, viewport.ClientSize.Width - SystemInformation.VerticalScrollBarWidth);
+                var origin = viewport.AutoScrollPosition;
+                if (width >= 620 * DeviceDpi / 96)
                 {
-                    int height = minimumHeight;
-                    if (card.Controls.Count == 1 && card.Controls[0].AutoSize)
-                        height = Math.Max(height, card.Controls[0].GetPreferredSize(new Size(width - card.Padding.Horizontal, 0)).Height
-                            + card.HeaderHeight + card.Padding.Vertical);
-                    card.SetBounds(0, top, width, height);
-                    top += height;
+                    int gap = 4 * DeviceDpi / 96;
+                    int left = (width - gap) / 2, right = width - gap - left;
+                    int detect = ContentHeight(_cardDetect, right);
+                    int total = Math.Max(ContentHeight(_cardScanManager, left), detect + gap + ContentHeight(_cardBehave, right));
+                    _cardScanManager.SetBounds(origin.X, origin.Y, left, total);
+                    _cardDetect.SetBounds(origin.X + left + gap, origin.Y, right, detect);
+                    _cardBehave.SetBounds(origin.X + left + gap, origin.Y + detect + gap, right, total - detect - gap);
+                }
+                else
+                {
+                    int top = origin.Y;
+                    foreach (var card in new[] { _cardScanManager, _cardDetect, _cardBehave })
+                    {
+                        card.SetBounds(origin.X, top, width, ContentHeight(card, width));
+                        top = card.Bottom;
+                    }
                 }
             }
-            viewport.ClientSizeChanged += (_, _) => ResizeCards();
-            ResizeCards();
+            viewport.ClientSizeChanged += (_, _) => Arrange();
+            viewport.VisibleChanged += (_, _) => Arrange();
+            _lblThreshold.SizeChanged += (_, _) => Arrange();
+            _lblSquelchLinkStatus.SizeChanged += (_, _) => Arrange();
+            Arrange();
             page.Controls.Add(viewport);
-            tabs.TabPages.Add(page);
+            _scanControls.TabPages.Add(page);
+        }
+
+        /// <summary>Manual and robot lockouts share one tab in equal halves.</summary>
+        private void AddLockoutsTab()
+        {
+            _lockoutsPage = new TabPage("Lockouts") { BackColor = CardGroupBox.CardColor };
+            var halves = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, AutoScroll = true };
+            halves.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            halves.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            halves.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            foreach (var card in new[] { _cardLock, _cardRobotLock })
+            {
+                card.Dock = DockStyle.Fill;
+                card.MinimumSize = new Size(0, 220 * DeviceDpi / 96);
+                halves.Controls.Add(card);
+            }
+            // Percent rows would otherwise shrink below the card minimum and overlap.
+            halves.AutoScrollMinSize = new Size(0, 2 * (_cardLock.MinimumSize.Height + _cardLock.Margin.Vertical));
+            _lockoutsPage.Controls.Add(halves);
+            _scanControls.TabPages.Add(_lockoutsPage);
+            UpdateLockoutTabTitle();
+        }
+
+        private void UpdateLockoutTabTitle()
+        {
+            if (_lockoutsPage == null) return;
+            int count = _lstLockouts.Items.Count + _robotLockoutCount;
+            _lockoutsPage.Text = count > 0 ? $"Lockouts ({count})" : "Lockouts";
         }
 
         private static Panel ScrollableCard(CardGroupBox card, int minimumWidth, int minimumHeight)
@@ -374,8 +427,11 @@ namespace RandySDR
                     height = Math.Max(height, card.Controls[0].GetPreferredSize(new Size(width - card.Padding.Horizontal, 0)).Height
                         + card.HeaderHeight + card.Padding.Vertical);
                 card.Size = new Size(width, Math.Max(height, viewport.ClientSize.Height - SystemInformation.HorizontalScrollBarHeight));
+                viewport.PerformLayout();
             }
             viewport.ClientSizeChanged += (_, _) => ResizeCard();
+            // A transient wider layout can leave a stale scroll range behind until the panel is shown.
+            viewport.VisibleChanged += (_, _) => ResizeCard();
             ResizeCard();
             return viewport;
         }
@@ -471,6 +527,8 @@ namespace RandySDR
 
         private void RememberScanResultsHeight()
         {
+            // Sizes measured before the window is shown would pin the results panel to a sliver.
+            if (!Visible) return;
             int height = _scanGrid.GetRowHeights()[1];
             if (height > 0) _scanResultsHeight = height;
         }
@@ -486,19 +544,18 @@ namespace RandySDR
                 _scanGrid.RowStyles[1].SizeType = SizeType.Absolute;
                 _scanGrid.RowStyles[1].Height = 0;
             }
-            else if (_operatingMode == OperatingMode.Scan && _workspace.Panel2Collapsed)
+            else if (_operatingMode == OperatingMode.Scan && _workspace.Panel2Collapsed && _scanResultsHeight > 0)
             {
                 _scanGrid.RowStyles[0].Height = 100;
                 _scanGrid.RowStyles[1].SizeType = SizeType.Absolute;
                 int maximum = Math.Max(1, _scanGrid.ClientSize.Height - 200 * DeviceDpi / 96);
-                _scanGrid.RowStyles[1].Height = Math.Clamp(
-                    _scanResultsHeight > 0 ? _scanResultsHeight : _scanGrid.ClientSize.Height / 2, 1, maximum);
+                _scanGrid.RowStyles[1].Height = Math.Clamp(_scanResultsHeight, 1, maximum);
             }
             else
             {
-                _scanGrid.RowStyles[0].Height = 50;
+                _scanGrid.RowStyles[0].Height = 62;
                 _scanGrid.RowStyles[1].SizeType = SizeType.Percent;
-                _scanGrid.RowStyles[1].Height = 50;
+                _scanGrid.RowStyles[1].Height = 38;
             }
             _scanGrid.PerformLayout();
         }

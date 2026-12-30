@@ -47,28 +47,27 @@ internal static class Program
             var am = Field<RadioButton>(form, "rdoDemodAm");
             var settings = Field<ScanSettings>(form, "_scanSettings");
             var robot = Field<RobotController>(form, "_robot");
-            var tabs = form.Controls.Find("tabsRobot", true).OfType<TabControl>().Single();
-            Check(tabs.TabPages.Cast<TabPage>().Select(p => p.Text).SequenceEqual(
-                new[] { "Recent clips", "Lockouts" }),
-                "The robot must have separate clips and lockout tabs.");
-            Check(Field<ListView>(form, "_lstRobotLockouts").Parent!.Parent == tabs.TabPages[1]
-                && !Field<ListView>(form, "_lstRobotLockouts").CheckBoxes,
-                "The lockout tab must contain a selection list without delete checkboxes.");
+            var tabs = (TabControl)form.Controls.Find("scanControls", true).Single();
+            var lockList = Field<ListView>(form, "_lstRobotLockouts");
+            Control? lockHost = lockList;
+            while (lockHost != null && lockHost != Field<CardGroupBox>(form, "_cardRobotLock")) lockHost = lockHost.Parent;
+            Check(lockHost != null && lockHost.Parent!.Contains(Field<CardGroupBox>(form, "_cardLock"))
+                && !lockList.CheckBoxes,
+                "Manual and robot lockouts must share one tab, without delete checkboxes.");
             var robotCard = Field<CardGroupBox>(form, "_cardRobot");
             robotCard.Size = new Size(420 * form.DeviceDpi / 96, 560 * form.DeviceDpi / 96);
             Application.DoEvents();
             Check(Field<ListView>(form, "_lstRobotClips").Height >= 100,
-                "The clips tab must leave usable space for its list on a narrow card.");
-            var clipsLayout = (TableLayoutPanel)tabs.TabPages[0].Controls[0];
+                "Recent clips must keep usable space for the list on a narrow card.");
+            var clipsLayout = (TableLayoutPanel)form.Controls.Find("clipsSection", true).Single();
             foreach (var actionRow in clipsLayout.Controls.OfType<FlowLayoutPanel>())
                 foreach (Control button in actionRow.Controls)
                     Check(button.Right <= actionRow.ClientSize.Width && button.Bottom <= actionRow.ClientSize.Height,
                         $"Clip action '{button.Text}' must remain reachable on a narrow card.");
-            tabs.SelectedIndex = 1;
+            tabs.SelectedIndex = 2;
             Application.DoEvents();
-            Check(Field<ListView>(form, "_lstRobotLockouts").Height >= 100,
-                "The lockout tab must leave usable space for its list on a narrow card.");
-            var lockList = Field<ListView>(form, "_lstRobotLockouts");
+            Check(lockList.Height >= 100,
+                "The lockout tab must leave usable space for the robot lockout list.");
             long suggestion = robot.Store.AddLockout(999, 150_000_000, "test", "suggested", DateTime.UtcNow);
             Call(form, "RefreshRobotLists");
             lockList.Items.Cast<ListViewItem>().Single(i => (long)i.Tag! == suggestion).Selected = true;
@@ -507,8 +506,8 @@ internal static class Program
         Call(form, "RefreshRobotLists");
         Row(first).Selected = true;
         Row(second).Selected = true;
-        var tabs = form.Controls.Find("tabsRobot", true).OfType<TabControl>().Single();
-        tabs.SelectedIndex = 1;
+        var tabs = (TabControl)form.Controls.Find("scanControls", true).Single();
+        tabs.SelectedIndex = 2;
         Call(form, "RefreshRobotLists");
         tabs.SelectedIndex = 0;
         Application.DoEvents();

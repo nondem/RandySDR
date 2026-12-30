@@ -69,13 +69,11 @@ internal static class PresetLayoutChecks
                     "Re-enabling hits and activity restores its panel.");
                 var scanTabs = (TabControl)form.Controls.Find("scanControls", true).Single();
                 Check(scanTabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(
-                    new[] { "Radio", "Scan Manager", "Detection & Behaviour", "Lockouts" }) &&
+                    new[] { "Radio", "Scan", "Lockouts" }) &&
                     scanTabs.SelectedIndex == 0, "Scan must open on the first, Radio tab.");
                 Check(scanTabs.TabPages[1].Controls[0].Controls.OfType<CardGroupBox>().Select(card => card.Name)
-                    .SequenceEqual(new[] { "scan-scan-manager" }) &&
-                    scanTabs.TabPages[2].Controls[0].Controls.OfType<CardGroupBox>().Select(card => card.Name)
-                    .SequenceEqual(new[] { "scan-detection", "scan-behaviour" }),
-                    "Scan Manager must combine control and range in one card.");
+                    .SequenceEqual(new[] { "scan-scan-manager", "scan-detection", "scan-behaviour" }),
+                    "The Scan tab must hold the manager, detection and behaviour cards.");
                 var manager = Field<CardGroupBox>(form, "_cardScanManager");
                 foreach (string field in new[] { "_btnScanToggle", "_btnRobotScan", "_btnResume", "_btnLockout",
                     "_lblScanStatus", "_cmbMethod", "_numStart", "_numStop", "_numStep", "_lstPresets" })
@@ -183,13 +181,14 @@ internal static class PresetLayoutChecks
                         var cards = viewport.Controls.OfType<CardGroupBox>().ToArray();
                         foreach (var card in cards)
                             CheckChildrenFit(card.Controls[0]);
-                        if (cards.Length == 2)
+                        if (cards.Length > 1)
                         {
-                            Check(cards[0].Bottom <= cards[1].Top, "Combined cards must not overlap.");
-                            viewport.ScrollControlIntoView(cards[1]);
+                            Check(cards.All(a => cards.All(b => a == b || !a.Bounds.IntersectsWith(b.Bounds))),
+                                "Combined cards must not overlap.");
+                            viewport.ScrollControlIntoView(cards[^1]);
                             Application.DoEvents();
-                            Check(cards[1].Top < viewport.ClientSize.Height && cards[1].Bottom > 0,
-                                "The second combined card must be reachable by scrolling.");
+                            Check(cards[^1].Top < viewport.ClientSize.Height && cards[^1].Bottom > 0,
+                                "The last combined card must be reachable by scrolling.");
                         }
                     }
                     var robotCard = Field<CardGroupBox>(form, "_cardRobot");

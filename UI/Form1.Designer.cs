@@ -730,7 +730,7 @@
             // 
             lblFreqOffset.AutoSize = true;
             lblFreqOffset.Font = new Font("Consolas", 9F);
-            lblFreqOffset.ForeColor = Color.DarkBlue;
+            lblFreqOffset.ForeColor = Color.Silver;
             lblFreqOffset.Location = new Point(200, 108);
             lblFreqOffset.Margin = new Padding(4, 0, 4, 0);
             lblFreqOffset.Name = "lblFreqOffset";

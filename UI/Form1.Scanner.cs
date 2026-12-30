@@ -95,7 +95,7 @@ namespace RandySDR
             settleTip.SetToolTip(_numPathSettle, "Additional minimum wait for V4 HF boundary or gain, AGC, or sampling-path changes.");
             _chkAutoMode = new CheckBox { Text = "Auto-select mode by band", AutoSize = true, Margin = new Padding(0, 2, 16, 2) };
             _chkLog = new CheckBox { Text = "Log detections", AutoSize = true, Margin = new Padding(0, 2, 0, 2) };
-            var checks = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 0) };
+            var checks = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(3, 2, 3, 0) };
             checks.Controls.Add(_chkAutoMode);
             checks.Controls.Add(_chkLog);
 
@@ -106,11 +106,12 @@ namespace RandySDR
             _lblScanStatus = new Label
             {
                 Text = "Idle", ForeColor = Color.Silver, Dock = DockStyle.Fill, AutoSize = false,
-                Font = new Font("Segoe UI Semibold", 12f), TextAlign = ContentAlignment.MiddleLeft, MinimumSize = new Size(0, 36)
+                Font = new Font("Segoe UI Semibold", 10.5f), TextAlign = ContentAlignment.MiddleLeft,
+                MinimumSize = new Size(0, 48 * DeviceDpi / 96), Margin = new Padding(3, 4, 3, 4)
             };
             _scanGraph = new ScanGraph { Dock = DockStyle.Fill, Margin = new Padding(0, 6, 0, 6), MinimumSize = new Size(300, 260) };
 
-            _lstLog = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true, Margin = new Padding(0, 4, 0, 4) };
+            _lstLog = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, Margin = new Padding(0, 4, 0, 4) };
             _lstLog.Columns.Add("Time", 110);
             _lstLog.Columns.Add("MHz", 130);
             _lstLog.Columns.Add("dB", 90);
@@ -124,25 +125,25 @@ namespace RandySDR
             var btnClearLockouts = NewButton("Clear all");
 
             _cardScanManager = AddScanCard("Scan Manager", Stack(
-                ButtonRow(_btnScanToggle, _btnRobotScan),
-                ButtonRow(_btnResume, _btnLockout),
+                EqualColumns(2, _btnScanToggle, _btnRobotScan, _btnResume, _btnLockout),
                 _lblScanStatus,
-                FieldRow(("Scan method", _cmbMethod)),
-                FieldRow(("Start (MHz)", _numStart), ("Stop (MHz)", _numStop), ("Step (kHz)", _numStep)),
-                new Label { Text = "Band presets", AutoSize = true, Margin = new Padding(0, 2, 0, 2) },
-                _lstPresets));
+                CaptionedField("Scan method", _cmbMethod),
+                EqualColumns(3, CaptionedField("Start (MHz)", _numStart), CaptionedField("Stop (MHz)", _numStop),
+                    CaptionedField("Step (kHz)", _numStep)),
+                CaptionedField("Band presets", _lstPresets)));
             _cardDetect = AddScanCard("Detection", Stack(
                 OptionRow(_chkAutoThreshold, "Auto trim (dB)", _numAutoTrim),
                 Stack(_lblThreshold, _trackThreshold),
                 OptionRow(_chkLinkSquelch, "Squelch offset (dB)", _numSquelchOffset),
                 _lblSquelchLinkStatus));
-            var behaveRow = FieldRow(("When a signal is found", _cmbHold),
-                ("Hold / drop time (s)", _numHold), ("Settle time (ms)", _numSettle));
-            _cardBehave = AddScanCard("Behaviour", Stack(behaveRow,
-                FieldRow(("Discard I/Q buffers", _numDiscardBuffers), ("Path-change extra (ms)", _numPathSettle)), checks));
+            _cardBehave = AddScanCard("Behaviour", Stack(
+                CaptionedField("When a signal is found", _cmbHold),
+                EqualColumns(2, CaptionedField("Hold / drop time (s)", _numHold), CaptionedField("Settle time (ms)", _numSettle),
+                    CaptionedField("Discard I/Q buffers", _numDiscardBuffers), CaptionedField("Path-change extra (ms)", _numPathSettle)),
+                checks));
             _cardGraph = AddScanCard("Activity Graph", _scanGraph, 50);
             _cardLog = AddScanCard("Detection Log", ListSection(null, _lstLog, btnClearLog, btnSaveLog), 25);
-            _cardLock = AddScanCard("Locked-out Frequencies", ListSection("Skipped by the scanner", _lstLockouts, btnRemoveLockout, btnClearLockouts), 25);
+            _cardLock = AddScanCard("Manual Lockouts", ListSection("Added with 'Lock out signal'", _lstLockouts, btnRemoveLockout, btnClearLockouts), 25);
             BuildRobotCard();
 
             LoadScanSettingsToUi();
@@ -195,7 +196,7 @@ namespace RandySDR
             var card = new CardGroupBox
             {
                 Text = title,
-                Padding = new Padding(10, 4, 10, 8),
+                Padding = new Padding(10, 10, 10, 8),
             };
             content.Dock = DockStyle.Fill;
             card.Controls.Add(content);
@@ -218,6 +219,36 @@ namespace RandySDR
                 t.Controls.Add(r);
             }
             return t;
+        }
+
+        /// <summary>Grid whose equal-width cells keep rows of controls aligned and symmetrical.</summary>
+        private static TableLayoutPanel EqualColumns(int columns, params Control[] cells)
+        {
+            var t = new TableLayoutPanel
+            {
+                AutoSize = true, ColumnCount = columns, RowCount = (cells.Length + columns - 1) / columns, Margin = Padding.Empty
+            };
+            for (int i = 0; i < columns; i++) t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / columns));
+            for (int i = 0; i < t.RowCount; i++) t.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            for (int i = 0; i < cells.Length; i++)
+            {
+                cells[i].Dock = DockStyle.Fill;
+                if (cells[i] is Button button)
+                {
+                    button.AutoSize = false;
+                    button.Height = 34 * button.DeviceDpi / 96;
+                    button.Margin = new Padding(3);
+                }
+                t.Controls.Add(cells[i], i % columns, i / columns);
+            }
+            return t;
+        }
+
+        /// <summary>Caption above a control that fills the available width.</summary>
+        private static TableLayoutPanel CaptionedField(string caption, Control control)
+        {
+            control.Margin = new Padding(3, 0, 3, 4);
+            return Stack(new Label { Text = caption, AutoSize = true, Margin = new Padding(3, 2, 3, 2) }, control);
         }
 
         private static ComboBox NewCombo(string[] items, int width = 180)
@@ -245,7 +276,7 @@ namespace RandySDR
             };
 
         private static Button NewButton(string text) =>
-            new() { Text = text, AutoSize = true, MinimumSize = new Size(0, 30), Margin = new Padding(0, 2, 8, 2) };
+            new() { Text = text, AutoSize = true, MinimumSize = new Size(0, 32), Margin = new Padding(0, 2, 8, 2) };
 
         private static FlowLayoutPanel CompactRow(params Control[] controls)
         {
@@ -318,7 +349,6 @@ namespace RandySDR
             t.Controls.Add(list, 0, 1);
             var row = ButtonRow(buttons);
             row.Dock = DockStyle.Fill;
-            foreach (var b in buttons) b.MinimumSize = new Size(0, 36);
             t.Controls.Add(row, 0, 2);
             return t;
         }
@@ -771,6 +801,7 @@ namespace RandySDR
             _lstLockouts.Items.Clear();
             foreach (double mhz in _scanSettings.LockoutsMHz)
                 _lstLockouts.Items.Add($"{mhz:0.0000} MHz");
+            UpdateLockoutTabTitle();
             UpdateCardStates();
         }
 

@@ -7,7 +7,8 @@ namespace RandySDR
     {
         private const int RobotBandColumn = 8;
         private RobotController? _robot;
-        private CardGroupBox _cardRobot = null!;
+        private CardGroupBox _cardRobot = null!, _cardRobotLock = null!;
+        private int _robotLockoutCount;
         private CheckBox _chkRobotRecord = null!, _chkRobotTranscribe = null!, _chkRobotClassify = null!, _chkRobotEarlySkip = null!;
         private CheckBox _chkScreener = null!;
         private Label _lblScreener = null!;
@@ -59,12 +60,19 @@ namespace RandySDR
             _chkRobotEarlySkip = new CheckBox { Text = "Early-skip dead carriers", AutoSize = true };
             _chkScreener = new CheckBox { Text = "ScreenerBot (next lock)", AutoSize = true };
             var screenerSettings = NewButton("ScreenerBot settings");
-            _lblScreener = new Label { Text = "ScreenerBot off", AutoSize = true, Margin = new Padding(4, 7, 4, 0) };
+            _lblScreener = new Label { Text = "ScreenerBot off", AutoSize = true, Margin = new Padding(3, 2, 24, 2) };
             _cmbRobotLockout = NewCombo(new[] { "Off", "Suggest only", "Auto lockout" });
-            _cmbRobotLockout.Width = 140; // Ensure full text is visible
-            _lblRobotStatus = new Label { Text = _robotError ?? "Robot idle", AutoSize = true, ForeColor = Color.Gray, Margin = new Padding(0, 4, 0, 4) };
-            var flags = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Dock = DockStyle.Fill };
-            flags.Controls.AddRange(new Control[] { _chkRobotRecord, _chkRobotTranscribe, _chkRobotClassify, _chkRobotEarlySkip, _cmbRobotLockout, _chkScreener, screenerSettings, _lblScreener });
+            _cmbRobotLockout.Width = 170 * DeviceDpi / 96;
+            _lblRobotStatus = new Label { Text = _robotError ?? "Robot idle", AutoSize = true, ForeColor = Color.Gray, Margin = new Padding(3, 2, 3, 2) };
+            var lockoutLabel = new Label { Text = "Lockout:", AutoSize = true, Margin = new Padding(3, 0, 3, 0) };
+            foreach (var check in new[] { _chkRobotRecord, _chkRobotTranscribe, _chkRobotClassify, _chkRobotEarlySkip, _chkScreener })
+                check.Margin = new Padding(3, 2, 14, 2);
+            var lockoutField = CompactRow(lockoutLabel, _cmbRobotLockout);
+            lockoutField.Dock = DockStyle.None;
+            lockoutField.WrapContents = false;
+            var flags = CompactRow(_chkRobotRecord, _chkRobotTranscribe, _chkRobotClassify, _chkRobotEarlySkip,
+                _chkScreener, lockoutField, screenerSettings);
+            var status = CompactRow(_lblScreener, _lblRobotStatus);
             _chkScreener.CheckedChanged += (_, _) =>
             {
                 if (_robot != null) _robot.ScreenerEnabled = _chkScreener.Checked;
@@ -147,16 +155,25 @@ namespace RandySDR
             _inspectorDecode = AddInspectorTab(inspector, "Decode / Metadata", "inspectorDecode");
             _clipWorkspace.Panel2.Controls.Add(inspector);
             _clipWorkspace.Panel2Collapsed = true;
-            var clipsSection = ListSection(null, _clipWorkspace, btnPlay, btnStar, btnWrong, btnRedo, btnOpen, btnDelete, btnDeleteJunk, btnDeleteAll);
+            var btnDeleteMarked = NewButton("Delete marked");
+            btnDelete.Margin = new Padding(16, 2, 8, 2);
+            // Bottom row manages marks and deletion; the top row acts on the selected clip.
+            var clipsSection = ListSection(null, _clipWorkspace, btnMarkDelete, btnUnmarkDelete, btnClearAllMarks, btnDeleteMarked,
+                btnDelete, btnDeleteJunk, btnDeleteAll);
+            clipsSection.Name = "clipsSection";
+            clipsSection.Margin = Padding.Empty;
             clipsSection.Controls.RemoveAt(0);
             var clipHeader = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty };
-            var btnDetails = new Button { Text = "View details", AutoSize = true, Enabled = false };
-            var btnColumns = new Button { Name = "recentClipColumns", Text = "Columns...", AutoSize = true,
-                AccessibleName = "Choose recent clip columns" };
+            var btnDetails = NewButton("View details");
+            btnDetails.Enabled = false;
+            var btnColumns = NewButton("Columns...");
+            btnColumns.Name = "recentClipColumns";
+            btnColumns.AccessibleName = "Choose recent clip columns";
             btnColumns.Click += (_, _) => _robotClipColumnsMenu.Show(btnColumns, new Point(0, btnColumns.Height));
             btnColumns.Disposed += (_, _) => _robotClipColumnsMenu.Dispose();
-            var btnInspector = new Button { Name = "toggleInspector", Text = "Inspector ▸", AutoSize = true,
-                AccessibleName = "Toggle clip inspector" };
+            var btnInspector = NewButton("Inspector ▸");
+            btnInspector.Name = "toggleInspector";
+            btnInspector.AccessibleName = "Toggle clip inspector";
             btnInspector.Click += (_, _) =>
             {
                 _clipWorkspace.Panel2Collapsed = !_clipWorkspace.Panel2Collapsed;
@@ -167,21 +184,13 @@ namespace RandySDR
                 btnInspector.Text = _clipWorkspace.Panel2Collapsed ? "Inspector ▸" : "Inspector ◂";
                 UpdateClipInspector();
             };
-            clipHeader.Controls.Add(btnDetails);
-            clipHeader.Controls.Add(btnInspector);
-            clipHeader.Controls.Add(btnColumns);
+            btnOpen.Margin = new Padding(16, 2, 8, 2);
+            btnInspector.Margin = new Padding(16, 2, 8, 2);
+            clipHeader.Controls.AddRange(new Control[] { btnPlay, btnDetails, btnStar, btnWrong, btnRedo, btnInspector, btnColumns, btnOpen });
             clipsSection.Controls.Add(clipHeader, 0, 0);
-            var lockSection = ListSection("Suggestions / automatic lockouts", _lstRobotLockouts, btnAccept, btnRestore);
-            var tabs = new TabControl { Dock = DockStyle.Fill, Name = "tabsRobot" };
-            var clipsTab = new TabPage("Recent clips") { BackColor = CardGroupBox.CardColor };
-            var lockoutsTab = new TabPage("Lockouts") { BackColor = CardGroupBox.CardColor };
-            clipsSection.Dock = DockStyle.Fill;
-            lockSection.Dock = DockStyle.Fill;
-            clipsTab.Controls.Add(clipsSection);
-            lockoutsTab.Controls.Add(lockSection);
-            tabs.TabPages.Add(clipsTab);
-            tabs.TabPages.Add(lockoutsTab);
-            foreach (var c in new Control[] { flags, _lblRobotStatus, tabs })
+            var lockSection = ListSection("Automatic skips and suggestions (Restore to scan again)", _lstRobotLockouts, btnAccept, btnRestore);
+            _cardRobotLock = AddScanCard("Robot Lockouts", lockSection, 25);
+            foreach (var c in new Control[] { flags, status, clipsSection })
             {
                 c.Dock = DockStyle.Fill;
                 layout.Controls.Add(c);
@@ -200,7 +209,7 @@ namespace RandySDR
             }
             else
             {
-                _cardRobot.Enabled = false;
+                _cardRobot.Enabled = _cardRobotLock.Enabled = false;
                 _cmbRobotLockout.SelectedIndex = 0;
             }
             _loadingRobotUi = false;
@@ -313,16 +322,10 @@ namespace RandySDR
                         "Delete clips", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             };
-            var btnDeleteMarked = NewButton("Delete marked");
             var clipTip = new ToolTip();
             clipTip.SetToolTip(_lstRobotClips, "Select rows with Ctrl or Shift, or check the Mark boxes to delete marked clips.");
             clipTip.SetToolTip(btnDeleteJunk, "Delete visible unstarred carrier, tone and noise clips without accepted transcripts or pending/failed AI, including flagged transcript junk. Digital kinds are kept.");
             clipTip.SetToolTip(btnDeleteAll, "Delete every clip in the log, including clips not shown, starred clips and queued clips.");
-            clipHeader.Controls.Add(btnMarkDelete);
-            clipHeader.Controls.Add(btnUnmarkDelete);
-            clipHeader.Controls.Add(btnClearAllMarks);
-            clipHeader.Controls.Add(btnDeleteMarked);
-            
             btnDeleteMarked.Click += (_, _) => DeleteIds(_lstRobotClips.Items.Cast<ListViewItem>()
                 .Where(i => i.Checked).Select(i => (long)i.Tag!).ToList(), "marked clips");
             
@@ -546,7 +549,7 @@ namespace RandySDR
 
         private static ListView NewRobotList(bool multi, params object[] cols)
         {
-            var lv = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true, MultiSelect = multi, HideSelection = false, Margin = new Padding(0, 4, 0, 4), CheckBoxes = multi };
+            var lv = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = multi, HideSelection = false, Margin = new Padding(0, 4, 0, 4), CheckBoxes = multi };
             for (int i = 0; i < cols.Length; i += 2) lv.Columns.Add((string)cols[i], (int)cols[i + 1]);
             return lv;
         }
@@ -779,6 +782,11 @@ namespace RandySDR
                     }
                 }
                 finally { _lstRobotLockouts.EndUpdate(); }
+                _robotLockoutCount = lockouts.Count(l => l.Status == "active");
+                int suggested = lockouts.Count - _robotLockoutCount;
+                _cardRobotLock.BadgeText = suggested > 0 ? $"{_robotLockoutCount} ACTIVE / {suggested} SUGGESTED"
+                    : $"{_robotLockoutCount} ACTIVE";
+                UpdateLockoutTabTitle();
                 _updateLockoutActions();
                 UpdateClipInspector();
                 _robotError = null;
