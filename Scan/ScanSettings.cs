@@ -24,6 +24,7 @@ namespace RandySDR
     public sealed class ScanSettings
     {
         public const string LawEnforcementVhfPresetName = "Law Enforcement VHF 136-174 MHz";
+        public const string MarineVhfPresetName = "Marine VHF 156-162.4 / 25 kHz";
         public double StartMHz { get; set; } = 88.1;
         public double StopMHz { get; set; } = 107.9;
         public double StepKHz { get; set; } = 200;

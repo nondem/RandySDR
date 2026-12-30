@@ -7,7 +7,12 @@ namespace RandySDR
 
     public sealed record DigitalDecodeResult(
         DigitalProtocol Protocol, string? ColorCodeOrNac, int? Slot,
-        string? TalkgroupOrId, bool IsEncrypted, string Summary, DigitalDecodeQuality? Quality = null);
+        string? TalkgroupOrId, bool IsEncrypted, string Summary, DigitalDecodeQuality? Quality = null)
+    {
+        /// <summary>Temporary WAV of clear decoded voice; the receiver of the result deletes it.</summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string? VoiceWavPath { get; init; }
+    }
 
     public sealed record DigitalDecodeContext(long ClipId, SignalKind? ClassifierSignalKind,
         double? SignalClassifierConfidence, double? ClipDurationSeconds);

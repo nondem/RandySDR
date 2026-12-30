@@ -80,6 +80,34 @@ namespace RandySDR
             return sum / (2 * (half - DcMaskBins));
         }
 
+        /// <summary>
+        /// Walks from offsetHz to the spectral centre of the signal there (mean shift over +/- halfWidthHz),
+        /// ignoring bins within 6 dB of the noise floor. Returns the offset from the tuned frequency.
+        /// </summary>
+        public double SignalCentre(double offsetHz, double halfWidthHz, double floorDb)
+        {
+            int c = FftSize / 2;
+            double noise = 4 * Math.Pow(10, floorDb / 10);
+            int half = (int)Math.Round(halfWidthHz / BinHz);
+            for (int pass = 0; pass < 8; pass++)
+            {
+                int mid = c + (int)Math.Round(offsetHz / BinHz);
+                double weight = 0, moment = 0;
+                for (int k = Math.Max(0, mid - half); k <= Math.Min(FftSize - 1, mid + half); k++)
+                {
+                    double excess = Math.Max(0, _power[k] - noise);
+                    weight += excess;
+                    moment += excess * (k - c);
+                }
+                if (weight <= 0) break;
+                double next = moment / weight * BinHz;
+                bool converged = Math.Abs(next - offsetHz) < BinHz;
+                offsetHz = next;
+                if (converged) break;
+            }
+            return offsetHz;
+        }
+
         /// <summary>Noise-floor estimate (dB): 25th percentile of block-mean power across the central 80% of the band.</summary>
         public double NoiseFloorDb(double blockHz)
         {

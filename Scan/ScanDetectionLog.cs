@@ -3,7 +3,7 @@ using System.Text;
 
 namespace RandySDR
 {
-    public sealed record ScanDetectionLogEntry(DateTime Time, double MHz, double Db, string Mode, string Channel);
+    public sealed record ScanDetectionLogEntry(DateTimeOffset Time, double MHz, double Db, string Mode, string Channel);
 
     public sealed class ScanDetectionLog : IDisposable
     {
@@ -17,7 +17,7 @@ namespace RandySDR
 
         public ScanDetectionLog(string directory)
         {
-            string fileName = $"scan-log-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.csv";
+            string fileName = $"scan-log-{AppTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.csv";
             _filePath = Path.Combine(directory, fileName);
         }
 

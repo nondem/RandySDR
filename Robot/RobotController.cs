@@ -25,8 +25,12 @@ namespace RandySDR
         private long _lockCounter = DateTime.UtcNow.Ticks;
         private Dictionary<long, DateTime> _activeKeys = new();
         private DateTime _lastPurge = DateTime.MinValue;
+        private string? _loggedRecorderProblem;
         private long _lostAnalysisClips;
         private double _hangSeconds;
+        private double _lockedHz;
+        private readonly ConcurrentDictionary<long, bool> _digitalVoiceChannels = new();
+        private readonly ConcurrentQueue<double> _newDigitalVoiceHz = new();
         public RobotLogger Logger { get; }
 
         public RobotConfig Config { get; }
@@ -162,6 +166,7 @@ namespace RandySDR
             if (ScreenerEnabled && seconds == null)
                 Logger.LogWarn("ScreenerBot", "Invalid screening duration; continuing without screening",
                     $"Duration: {Config.ScreenerSeconds}; expected 4 to 30 seconds");
+            _lockedHz = hz;
             _recorder.Begin(new ClipInfo(Interlocked.Increment(ref _lockCounter), hz, _modeProvider(), db, _stepHz()), seconds);
         }
 
@@ -176,10 +181,27 @@ namespace RandySDR
                 Logger.LogWarn("RobotController", "Skip diagnostic queue full", $"{hz / 1e6:F4} MHz: {reason}");
         }
 
-        public bool EarlySkipDue =>
-            (Config.EarlySkip && _recorder.IsRecording
-            && _recorder.SquelchInactiveFor(Config.EarlySkipSeconds))
-            || (Config.SpeechEarlySkip && _recorder.SpeechSkipDue);
+        /// <summary>Why the scanner should leave the locked channel now (the clip is kept), or null to stay.</summary>
+        public string? AutoReleaseReason
+        {
+            get
+            {
+                if (!_recorder.IsRecording) return null;
+                if (_recorder.StaleInterferenceDue) return "interference";
+                if (Config.SpeechEarlySkip && _recorder.SpeechSkipDue) return "no-speech";
+                if (Config.EarlySkip && _recorder.SquelchInactiveFor(Config.EarlySkipSeconds)) return "squelch-inactive";
+                if (!ScreenerEnabled) return null;
+                // Digital voice sounds like noise, so only the decoder can vouch for it.
+                if (Config.NoSpeechReleaseSeconds > 0 && _recorder.NoSpeechFor(Config.NoSpeechReleaseSeconds)
+                    && !_digitalVoiceChannels.ContainsKey(LockoutPolicy.ChannelKey(_lockedHz, _stepHz())))
+                    return "no-voice";
+                return Config.MaxDwellSeconds > 0 && _recorder.LockAgeSeconds >= Config.MaxDwellSeconds
+                    ? "max-dwell" : null;
+            }
+        }
+
+        /// <summary>A channel the decoder has just found clear digital voice on, so the scanner can stop avoiding it.</summary>
+        public bool TryTakeDigitalVoiceChannel(out double hz) => _newDigitalVoiceHz.TryDequeue(out hz);
 
         // ---------- lockouts ----------
 
@@ -305,7 +327,7 @@ namespace RandySDR
                     { 
                         if (item.Clip is { } clip) ProcessClip(clip);
                         else Logger.LogInfo("ScreenerBot", $"Automatically skipped {item.Hz / 1e6:F4} MHz",
-                            item.SkipReason == "confirmation-silence" ? item.SkipReason : $"{item.SkipReason}; retry in 30 seconds");
+                            item.SkipReason == "confirmation-silence" ? item.SkipReason : $"{item.SkipReason}; channel cooling down");
                     }
                     catch (Exception ex)
                     {
@@ -341,6 +363,8 @@ namespace RandySDR
             SignalKind? signalKind = r.SignalKind is null or SignalKind.Unknown
                 ? signalClassification?.Kind ?? r.SignalKind
                 : r.SignalKind;
+            SignalClues? clues = r.Deleted ? null : ReadClues(r.Path, r.Info.Mode);
+            if (clues?.NoiseOnly == true) signalKind = SignalKind.Noise;
             bool classifierAllowsTranscription = signalClassification?.ShouldTranscribe
                 ?? WhisperTranscriber.ShouldTranscribe(signalKind);
             bool whisperBlocked = !WhisperTranscriber.ShouldTranscribe(signalKind);
@@ -359,12 +383,17 @@ namespace RandySDR
             bool screened = r.EndReason.StartsWith("screened-", StringComparison.Ordinal);
             bool transcribe = !r.Deleted && Config.Transcribe && (_transcribe != null || classifierAllowsTranscription)
                 && !whisperBlocked;
-            bool queueAi = transcribe || decoderWork;
-            string? gateStatus = !r.Deleted && whisperBlocked && !decoderWork
+            // The classifier only guesses; the decoder decides whether an unrecognised signal is digital.
+            bool probe = !r.Deleted && File.Exists(r.Path)
+                && (signalKind == SignalKind.CarrierSpur || signalKind == SignalKind.Unknown && Config.Transcribe)
+                && DigitalDecoder.CanDecode(SignalKind.DigitalVoice);
+            bool queueAi = transcribe || decoderWork || probe;
+            string? gateStatus = !r.Deleted && whisperBlocked && !decoderWork && !probe
                 && signalKind is (SignalKind.DigitalVoice or SignalKind.DataBurst)
                     ? (lowConfidence ? "decode-low-confidence" : File.Exists(r.Path) ? "decode-unavailable" : "decode-unsupported")
                     : gateSkipped && !decoderWork ? "transcription-skipped" : null;
             long id = Store.InsertClip(r, m, key, queueAi, signalClassification);
+            if (clues != null) Store.SetClues(id, clues.Describe());
             if (signalKind != null || decodeSummary != null || gateStatus != null)
                 Store.SetDecodeMetadata(id, signalKind, decodeSummary, gateStatus);
             if (gateStatus is "decode-unavailable" or "decode-unsupported" or "decode-low-confidence")
@@ -386,21 +415,6 @@ namespace RandySDR
                 Logger.LogDebug("ClipAnalyzer", "Analysis skipped", $"Clip ID: {id}; {(r.Deleted ? "deleted" : "disabled")}");
             }
 
-            if (DateTime.UtcNow - _lastPurge > TimeSpan.FromHours(6))
-            {
-                try
-                {
-                    var removed = Store.PurgeAudio(Config.VoiceRetentionDays, Config.CarrierRetentionDays, DateTime.UtcNow);
-                    _lastPurge = DateTime.UtcNow;
-                    Logger.LogInfo("RobotController", $"Audio purge completed", $"{removed} clips removed");
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
-                {
-                    _lastPurge = DateTime.UtcNow;
-                    Logger.LogError("RobotController", "Audio purge failed", ex.Message);
-                }
-            }
-
             bool voiceish = m != null && m.Class is ClipClass.Voice or ClipClass.Uncertain && m.SpeechSec > 0.3;
             if (screened)
             {
@@ -417,7 +431,7 @@ namespace RandySDR
                 Logger.LogInfo("SignalClassifier", "Skipped Whisper for suspected non-voice audio",
                     $"Clip ID: {id}, Signal: {signalKind}, Confidence: {signalClassification?.Confidence:P0}");
             }
-            else if (!queueAi && !screened)
+            if ((!queueAi || probe && !transcribe) && !screened)
             {
                 if (voiceish && !Config.Transcribe && gateStatus == null) Store.SetStatus(id, "transcription-disabled");
                 if (m != null && m.Class != ClipClass.Voice)
@@ -428,6 +442,18 @@ namespace RandySDR
             }
             
             Changed?.Invoke();
+        }
+
+        private SignalClues? ReadClues(string path, string mode)
+        {
+            if (!File.Exists(path)) return null;
+            try { return SignalClueAnalyzer.AnalyzeFile(path, mode); }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException
+                or NotSupportedException or FormatException)
+            {
+                Logger.LogWarn("SignalClues", "Clue analysis failed", $"Clip: {Path.GetFileName(path)}; {ex.Message}");
+                return null;
+            }
         }
 
         private static string SignalSkipSummary(
@@ -442,6 +468,7 @@ namespace RandySDR
                 : !decoderConfigured ? "Data burst (WAV saved; no decoder configured)"
                 : "Data burst (un-decoded)",
             SignalKind.CarrierSpur => "Suspected carrier spur (skipped Whisper)",
+            SignalKind.Noise => "Noise only; no signal found (skipped Whisper)",
             _ => "Suspected non-voice signal (skipped Whisper)"
         };
 
@@ -491,6 +518,33 @@ namespace RandySDR
             return string.Join(" | ", details);
         }
 
+        // Runs on the AI thread between jobs, so it works even when no clips are arriving
+        // (a paused recorder would otherwise never purge).
+        private void Maintain()
+        {
+            var problem = _recorder.LastError;
+            if ((problem == null) != (_loggedRecorderProblem == null))
+            {
+                if (problem != null) Logger.LogWarn("ClipRecorder", problem);
+                else Logger.LogInfo("ClipRecorder", "Recording resumed");
+                _loggedRecorderProblem = problem;
+                Changed?.Invoke();
+            }
+
+            if (DateTime.UtcNow - _lastPurge <= TimeSpan.FromHours(6)) return;
+            _lastPurge = DateTime.UtcNow;
+            try
+            {
+                var removed = Store.PurgeAudio(Config.VoiceRetentionDays, Config.CarrierRetentionDays, DateTime.UtcNow);
+                Logger.LogInfo("RobotController", "Audio purge completed", $"{removed} clips removed");
+                if (removed > 0) Changed?.Invoke();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
+            {
+                Logger.LogError("RobotController", "Audio purge failed", ex.Message);
+            }
+        }
+
         private void AiLoop()
         {
             try
@@ -500,6 +554,7 @@ namespace RandySDR
                 {
                     try
                     {
+                        Maintain();
                         (ClipRow Clip, int Attempts, bool ManualOverride)? pending;
                         lock (_aiSchedulingGate)
                         {
@@ -575,6 +630,16 @@ namespace RandySDR
                 throw new FileNotFoundException("Clip audio is unavailable.", job.Path);
             }
 
+            if (clipInfo.Clues is null && ReadClues(job.Path, clipInfo.Mode) is { } clues)
+                Store.SetClues(job.ClipId, clues.Describe());
+            // Re-run AI overrides the noise label.
+            if (kind == SignalKind.Noise && job.ManualOverride)
+            {
+                kind = SignalKind.Unknown;
+                decodeSummary = null;
+                Store.SetDecodeMetadata(job.ClipId, kind, decodeSummary);
+            }
+
             if (_transcribe is null && (kind is null or SignalKind.Unknown))
             {
                 var classification = SignalClassifier.ClassifyFile(job.Path);
@@ -590,9 +655,15 @@ namespace RandySDR
                 }
                 Store.SetDecodeMetadata(job.ClipId, kind, decodeSummary);
             }
+            DigitalDecodeResult? probed = null;
+            if (kind is (SignalKind.Unknown or SignalKind.CarrierSpur) && DigitalDecoder.CanDecode(SignalKind.DigitalVoice))
+            {
+                probed = await ProbeDigital(job, clipInfo, ct).ConfigureAwait(false);
+                if (probed != null) kind = SignalKind.DigitalVoice;
+            }
             if (!WhisperTranscriber.ShouldTranscribe(kind))
             {
-                if (kind is (SignalKind.DigitalVoice or SignalKind.DataBurst) && !job.ManualOverride
+                if (probed == null && kind is (SignalKind.DigitalVoice or SignalKind.DataBurst) && !job.ManualOverride
                     && DigitalDecoder.CanDecode(kind.Value)
                     && IsBelowDecoderConfidence(clipInfo.ClassifierSignalKind == kind
                         ? clipInfo.SignalClassifierConfidence : null))
@@ -612,7 +683,7 @@ namespace RandySDR
                     {
                         var context = new DigitalDecodeContext(job.ClipId, clipInfo.ClassifierSignalKind,
                             clipInfo.SignalClassifierConfidence, clipInfo.DurationSec);
-                        result = await DigitalDecoder.DecodeAsync(job.Path, kind.Value, context, ct).ConfigureAwait(false);
+                        result = probed ?? await DigitalDecoder.DecodeAsync(job.Path, kind.Value, context, ct).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
@@ -659,7 +730,32 @@ namespace RandySDR
                         string status = result.Quality == DigitalDecodeQuality.PartialSync ? "decode-partial-sync"
                             : !hasDecode ? "decode-no-result"
                             : result.IsEncrypted ? "decoded-encrypted" : "decoded";
-                        Store.SetDecodeMetadata(job.ClipId, decodedKind, decodedSummary, status);
+                        // A clip awaiting voice transcription stays queued so a restart or failure retries it.
+                        bool transcribeVoice = result.VoiceWavPath != null && Config.Transcribe
+                            && hasDecode && !result.IsEncrypted;
+                        if (!hasDecode && !result.IsEncrypted && kind == SignalKind.DigitalVoice && Config.Transcribe
+                            && await TryRecoverAnalogSpeech(job, clipInfo, decodedSummary, ct).ConfigureAwait(false))
+                            return;
+                        Store.SetDecodeMetadata(job.ClipId, decodedKind, decodedSummary, transcribeVoice ? null : status);
+                        if (hasDecode && !result.IsEncrypted && result.VoiceWavPath != null
+                            && decodedKind == SignalKind.DigitalVoice)
+                        {
+                            _digitalVoiceChannels[job.Key] = true;
+                            _newDigitalVoiceHz.Enqueue(job.Hz);
+                        }
+                        if (result.VoiceWavPath is { } voicePath)
+                        {
+                            try
+                            {
+                                if (transcribeVoice)
+                                    await TranscribeDecodedVoice(job, clipInfo with { Path = voicePath }, ct)
+                                        .ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                File.Delete(voicePath);
+                            }
+                        }
                         Logger.LogInfo("SidecarDecoderClient", hasDecode && result.IsEncrypted ? "Encrypted signal identified"
                             : hasDecode ? "Digital decode completed" : "No digital frame sync identified",
                             $"Clip ID: {job.ClipId}; {decodedSummary}");
@@ -687,7 +783,7 @@ namespace RandySDR
                             "No decoder route configured for this signal kind.");
                     }
                 }
-                Logger.LogInfo("SignalClassifier", "Skipped Whisper for non-analog signal",
+                Logger.LogInfo("SignalClassifier", "Skipped Whisper on raw FM audio for non-analog signal",
                     $"Clip ID: {job.ClipId}, Signal: {kind}");
                 return;
             }
@@ -747,6 +843,98 @@ namespace RandySDR
             Logger.LogInfo("WhisperTranscriber", $"Transcription complete", 
                 $"{fileName}: {text.Length} chars, {text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Count()} words");
 
+            await ClassifyTranscript(job, text, ct);
+        }
+
+        /// <summary>
+        /// The digital-voice guess is a heuristic; when the decoder finds no verified signal, keep the clip's
+        /// audio if Whisper hears real words in it. Static comes back as captions or stray words.
+        /// </summary>
+        private async Task<bool> TryRecoverAnalogSpeech(AiJob job, ClipRow clip, string decodedSummary, CancellationToken ct)
+        {
+            WhisperTranscriptionResult? transcription = null;
+            string text;
+            if (_transcribe is null)
+            {
+                transcription = await Whisper.TranscribeWithDiagnosticsAsync(
+                    clip.Path, clip.SquelchTailStartSec, SignalKind.AnalogVoice, ct).ConfigureAwait(false);
+                text = transcription.Text;
+            }
+            else text = await _transcribe(clip, ct).ConfigureAwait(false);
+
+            var words = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            bool speech = (words.Length >= 3 || words.Any(IsCallSign))
+                && transcription?.AverageProbability is not < 0.5
+                && !WhisperTranscriber.IsJunkTranscript(text, transcription?.DurationSeconds ?? clip.DurationSec,
+                    transcription?.VoicedRatio, transcription?.NoSpeechProbability,
+                    transcription?.AverageProbability, Config);
+            if (!speech || Store.GetClip(job.ClipId) is not { Deleted: false }) return false;
+
+            Store.SetDecodeMetadata(job.ClipId, SignalKind.AnalogVoice, decodedSummary + " | analog speech recovered");
+            Store.SetTranscript(job.ClipId, text);
+            RestoreChannelLockouts(job.Key);
+            AiStatus = "Analog speech recovered";
+            Logger.LogInfo("WhisperTranscriber", "Analog speech recovered from clip with no digital sync",
+                $"Clip ID: {job.ClipId}; {text.Length} chars");
+            await ClassifyTranscript(job, text, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        private static bool IsCallSign(string word) =>
+            System.Text.RegularExpressions.Regex.IsMatch(word.Trim('.', ',', '!', '?'),
+                @"^[AKNW][A-Z]?\d[A-Z]{1,3}$");
+
+        /// <summary>Runs the voice decoder on an unrecognised clip; returns only a verified decode.</summary>
+        private async Task<DigitalDecodeResult?> ProbeDigital(AiJob job, ClipRow clip, CancellationToken ct)
+        {
+            try
+            {
+                var context = new DigitalDecodeContext(job.ClipId, clip.ClassifierSignalKind,
+                    clip.SignalClassifierConfidence, clip.DurationSec);
+                var result = await DigitalDecoder.DecodeAsync(job.Path, SignalKind.DigitalVoice, context, ct)
+                    .ConfigureAwait(false);
+                if (result is { Quality: DigitalDecodeQuality.Decoded, Protocol: not DigitalProtocol.Unknown })
+                    return result;
+                if (result?.VoiceWavPath is { } voicePath) File.Delete(voicePath);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Logger.LogWarn("SidecarDecoderClient", "Digital probe failed", $"Clip ID: {job.ClipId}; {ex.Message}");
+            }
+            return null;
+        }
+
+        private async Task TranscribeDecodedVoice(AiJob job, ClipRow voice, CancellationToken ct)
+        {
+            // Transcript rejection must not reclassify the clip as noise: the decoder proved it is real traffic.
+            WhisperTranscriptionResult? transcription = null;
+            string text;
+            if (_transcribe is null)
+            {
+                transcription = await Whisper.TranscribeWithDiagnosticsAsync(voice.Path, null, ct);
+                text = transcription.Text;
+            }
+            else text = await _transcribe(voice, ct);
+            if (Store.GetClip(job.ClipId) is not { Deleted: false } current) return;
+            if (text.Length == 0 || WhisperTranscriber.IsJunkTranscript(text,
+                transcription?.DurationSeconds ?? voice.DurationSec, transcription?.VoicedRatio,
+                transcription?.NoSpeechProbability, transcription?.AverageProbability, Config))
+            {
+                Store.SetStatus(job.ClipId, current.Transcript.Length > 0 ? "transcribed" : "decoded");
+                Logger.LogInfo("WhisperTranscriber", "No usable speech in decoded digital voice",
+                    $"Clip ID: {job.ClipId}: {text}");
+                return;
+            }
+            Store.SetTranscript(job.ClipId, text);
+            if (!current.Wrong) RestoreChannelLockouts(job.Key);
+            Logger.LogInfo("WhisperTranscriber", "Transcribed decoded digital voice",
+                $"Clip ID: {job.ClipId}: {text.Length} chars");
+            await ClassifyTranscript(job, text, ct);
+        }
+
+        private async Task ClassifyTranscript(AiJob job, string text, CancellationToken ct)
+        {
+            var fileName = Path.GetFileName(job.Path);
             if (!Config.Classify)
             {
                 Logger.LogDebug("RobotController", "Classification disabled; skipping Ollama call");

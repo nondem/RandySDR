@@ -38,6 +38,12 @@ internal static class Program
             Console.WriteLine("Gain and input control checks passed.");
             return;
         }
+        if (args.Contains("--recovery-only"))
+        {
+            CheckReceiverRecovery();
+            Console.WriteLine("Receiver recovery checks passed.");
+            return;
+        }
         if (args.Contains("--scan-mode-only"))
         {
             CheckLiveScanRange();
@@ -52,6 +58,7 @@ internal static class Program
             ManualTuningChecks.Run();
             CheckDriverConfigurationResults();
             CheckDeviceOpening();
+            CheckReceiverRecovery();
             CheckLiveScanRange();
             CheckRobotScanModes();
             if (Environment.GetEnvironmentVariable("RANDYSDR_HARDWARE_CHECK") == "1")
@@ -72,7 +79,7 @@ internal static class Program
             using (var form = CreateForm(directory))
             {
                 var radio = FindCard(form, "radio");
-                var scan = FindCard(form, "scan-scan-range");
+                var scan = FindCard(form, "scan-scan-manager");
                 var scanViewport = scan.Controls.OfType<Panel>().Single();
                 Check(radio.Text == "Radio", "The consolidated controls must appear in a Radio card.");
                 foreach (string controlName in new[] { "cmbDevices", "numFrequency", "trackVolume", "trackTunerGain",
@@ -356,6 +363,9 @@ internal static class Program
 
     private static void CheckDeviceOpening()
     {
+        // Handlers are invoked directly here, outside a message loop, so keep awaits on the UI thread.
+        WindowsFormsSynchronizationContext.AutoInstall = false;
+        SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
         string directory = Path.Combine(Path.GetTempPath(), "RandySDR-open-check-" + Guid.NewGuid());
         Directory.CreateDirectory(directory);
         try
@@ -481,6 +491,54 @@ internal static class Program
         }
     }
 
+    private static void CheckReceiverRecovery()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "RandySDR-recovery-check-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var form = CreateForm(directory);
+            var device = new DeviceInfo { Index = 0, Name = "Test SDR", Serial = "" };
+            var devices = Field<List<DeviceInfo>>(form, "_devices");
+            devices.Clear();
+            devices.Add(device);
+            var list = Field<ComboBox>(form, "cmbDevices");
+            list.Items.Clear();
+            list.Items.Add("Test SDR");
+            list.SelectedIndex = 0;
+            SetField(form, "_runDeviceOpen", (Func<Func<int[]>, Task<int[]>>)(_ => Task.FromResult(new[] { 0, 100, 200 })));
+            SetField(form, "_listDevices", (Func<List<DeviceInfo>>)(() => new List<DeviceInfo>()));
+            var gain = Field<TrackBar>(form, "trackTunerGain");
+            gain.Maximum = 200;
+            gain.Value = 200;
+            var status = Field<Label>(form, "lblStatus");
+            void Attempt()
+            {
+                var attempt = (Task)typeof(Form1).GetMethod("TryRecoverReceiverAsync", PrivateInstance)!.Invoke(form, null)!;
+                WaitFor(() => attempt.IsCompleted, "A recovery attempt must finish without prompting.");
+                attempt.GetAwaiter().GetResult();
+            }
+
+            Call(form, "BeginReceiverRecovery", false);
+            Check(Field<bool>(form, "_keepingAwake"), "The PC must stay awake while the receiver is being recovered.");
+            Attempt();
+            Check(Field<bool>(form, "_recovering") && status.Text.Contains("not found") && status.Text.Contains("10 s"),
+                $"A missing device must be retried with backoff (status: {status.Text}).");
+            SetField(form, "_listDevices", (Func<List<DeviceInfo>>)(() => new List<DeviceInfo> { device }));
+            Attempt();
+            Check(Field<bool>(form, "_recovering") && gain.Value == 200 && status.Text.Contains("20 s"),
+                $"Reopening must keep the gain and retry a failed start (gain: {gain.Value}, status: {status.Text}).");
+            Call(form, "btnStop_Click", form, EventArgs.Empty);
+            Check(!Field<bool>(form, "_recovering") && !Field<bool>(form, "_keepingAwake"),
+                "Pressing Stop must cancel recovery and allow sleep.");
+        }
+        finally
+        {
+            foreach (string file in Directory.GetFiles(directory)) File.Delete(file);
+            Directory.Delete(directory);
+        }
+    }
+
     private static void CheckLiveScanRange()
     {
         string directory = Path.Combine(Path.GetTempPath(), "RandySDR-live-scan-check-" + Guid.NewGuid());
@@ -506,7 +564,7 @@ internal static class Program
             am.Checked = true;
             Call(form, "ToggleScan", false);
             var scanner = Field<SignalScanner>(form, "_scanner");
-            var range = FindCard(form, "scan-scan-range");
+            var range = FindCard(form, "scan-scan-manager");
             Check(scanner.State == ScanState.Scanning && range.Active && start.Enabled && stop.Enabled && step.Enabled && preset.Enabled,
                 "The scan range must remain active and editable while scanning.");
             Check(scanner.IsStartupSettling && Field<Label>(form, "_lblScanStatus").Text.Contains("Settling"),
@@ -539,8 +597,10 @@ internal static class Program
             Check(scanner.ChannelHz[1] - scanner.ChannelHz[0] == 100_000,
                 "A step edit must rebuild the active scan grid.");
             Call(scanner, "Lock", 0, 15d);
-            Check(scanner.State == ScanState.Locked && range.Active && start.Enabled,
-                "The scan range must remain editable while locked on a signal.");
+            Check(scanner.State == ScanState.Locked && range.Active && start.Enabled
+                && range.BadgeText == "LOCKED ON SIGNAL" && range.CustomBorderColor == Color.Red
+                && Field<Button>(form, "_btnResume").Enabled,
+                "Scan Manager must show the lock and keep range editing and Resume available.");
             step.Value = 200m;
             Check(scanner.State == ScanState.Scanning && scanner.ChannelHz[1] - scanner.ChannelHz[0] == 200_000,
                 "Editing the range while locked must resume scanning with the new plan.");
@@ -853,7 +913,7 @@ internal static class Program
             using var form = CreateForm(directory);
             Call(form, "SelectDashboardDefault");
             var presetList = Field<CheckedPresetList>(form, "_lstPresets");
-            var rangeCard = FindCard(form, "scan-scan-range");
+            var rangeCard = FindCard(form, "scan-scan-manager");
             void CheckPresetLayout(string layout)
             {
                 var viewport = rangeCard.Controls.OfType<Panel>().Single();
@@ -887,8 +947,8 @@ internal static class Program
                         + $"preferred {viewport.Controls[0].Controls[0].GetPreferredSize(new Size(viewport.ClientSize.Width, 0))}, "
                         + $"full width preferred {viewport.Controls[0].Controls[0].GetPreferredSize(new Size(card.Width - card.Padding.Horizontal, 0))}).");
             }
-            foreach (string id in new[] { "radio", "spectrum", "scan-scan-range", "scan-detection", "scan-behaviour",
-                "scan-scan-control", "scan-scan-robot", "scan-detection-log", "scan-locked-out-frequencies" })
+            foreach (string id in new[] { "radio", "spectrum", "scan-scan-manager", "scan-detection", "scan-behaviour",
+                "scan-scan-robot", "scan-detection-log", "scan-locked-out-frequencies" })
             {
                 var card = FindCard(form, id);
                 var viewport = card.Controls.OfType<Panel>().Single();
@@ -908,7 +968,7 @@ internal static class Program
                 }
             }
 
-            var range = FindCard(form, "scan-scan-range");
+            var range = FindCard(form, "scan-scan-manager");
             range.Width = 900;
             Application.DoEvents();
             var start = Field<NumericUpDown>(form, "_numStart");

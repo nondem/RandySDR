@@ -32,7 +32,9 @@ namespace RandySDR
         private readonly ConcurrentQueue<(byte[] Data, int Generation)> _bufferQueue = new();
         private readonly object _queueLock = new object();
         private bool _isRunning = false;
-        private Thread? _readThread;
+        private Thread? _readThread, _lastReader;
+        /// <summary>True when a stopped reader is still stuck inside a native USB read.</summary>
+        internal bool ReaderBlocked => !_isRunning && _lastReader is { IsAlive: true };
         private IntPtr _deviceHandle = IntPtr.Zero;
         private int _totalBuffersRead = 0;
         private int _totalBuffersDropped = 0;
@@ -78,6 +80,7 @@ namespace RandySDR
                 IsBackground = true,
                 Priority = ThreadPriority.AboveNormal
             };
+            _lastReader = _readThread;
             _readThread.Start();
 
             System.Diagnostics.Debug.WriteLine("✓ Started dedicated USB read thread");

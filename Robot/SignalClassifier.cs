@@ -9,6 +9,8 @@ namespace RandySDR
 
     public static class SignalClassifier
     {
+        /// <summary>Fixed score of the digital-voice heuristic; the default decoder gate must not exceed it.</summary>
+        public const double DigitalVoiceConfidence = 0.55;
         private const int SampleRate = 16000;
         private const int FrameSize = SampleRate / 50;
 
@@ -37,7 +39,7 @@ namespace RandySDR
             if (samples.Any(sample => !float.IsFinite(sample)))
                 throw new InvalidDataException("Audio contains a non-finite sample.");
 
-            float[] normalized = sampleRate == SampleRate ? samples : Resample(samples, sampleRate);
+            float[] normalized = RemoveDc(sampleRate == SampleRate ? samples : Resample(samples, sampleRate));
             int frames = normalized.Length / FrameSize;
             if (frames < 12)
                 return Unknown();
@@ -83,6 +85,8 @@ namespace RandySDR
             }
 
             double envelopeVariation = MeasureVariation(rms, meanRms);
+            if (IsMostlyInterference(normalized))
+                return Result(SignalKind.CarrierSpur, 0.9, voicingRatio, envelopePeriodicity, flatness);
             if (metrics.ToneRatio >= 0.65 && activeRatio >= 0.9
                 || envelopeVariation < 0.04 && flatness < 0.12 && metrics.SpeechRatio < 0.05 && activeRatio >= 0.9)
             {
@@ -100,7 +104,7 @@ namespace RandySDR
 
             if (activeRatio >= 0.15 && envelopePeriodicity < 0.65
                 && (metrics.SpeechRatio >= 0.03 || voicingRatio >= 0.12) && flatness >= 0.08)
-                return Result(SignalKind.DigitalVoice, 0.55, voicingRatio, envelopePeriodicity, flatness);
+                return Result(SignalKind.DigitalVoice, DigitalVoiceConfidence, voicingRatio, envelopePeriodicity, flatness);
 
             return Unknown(voicingRatio, envelopePeriodicity, flatness);
         }
@@ -113,6 +117,17 @@ namespace RandySDR
         private static SignalClassificationResult Unknown(
             double voicingRatio = 0, double envelopePeriodicity = 0, double flatness = 0) =>
             new(SignalKind.Unknown, 0, true, voicingRatio, envelopePeriodicity, flatness);
+
+        private static bool IsMostlyInterference(float[] samples)
+        {
+            const int window = SampleRate * 2;
+            int windows = samples.Length / window, junk = 0;
+            for (int i = 0; i < windows; i++)
+                if (SignalScreen.Classify(samples[(i * window)..((i + 1) * window)], SampleRate)
+                    is ClipClass.Interference or ClipClass.Tone)
+                    junk++;
+            return windows > 0 && junk >= windows * 0.8;
+        }
 
         private static double MeasureEnvelopePeriodicity(bool[] active)
         {
@@ -183,6 +198,21 @@ namespace RandySDR
                 sum += difference * difference;
             }
             return mean == 0 ? 0 : Math.Sqrt(sum / values.Length) / mean;
+        }
+
+        // FM audio from an off-frequency lock carries a large DC offset that hides speech from the heuristics.
+        private static float[] RemoveDc(float[] samples)
+        {
+            var output = new float[samples.Length];
+            float pole = (float)Math.Exp(-2 * Math.PI * 80 / SampleRate);
+            float previous = samples.Length > 0 ? samples[0] : 0, y = 0;
+            for (int i = 0; i < samples.Length; i++)
+            {
+                y = pole * (y + samples[i] - previous);
+                previous = samples[i];
+                output[i] = y;
+            }
+            return output;
         }
 
         private static float[] Resample(float[] samples, int sampleRate)

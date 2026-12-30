@@ -23,18 +23,77 @@ internal static class PresetLayoutChecks
                 var manual = Field<Panel>(form, "_manualRegion");
                 var tape = form.Controls.Find("frequencyTape", true).Single();
                 var spectrumToggle = Field<CheckBox>(form, "chkSpectrumEnabled");
+                var resultsToggle = Field<CheckBox>(form, "_showScanResults");
                 CheckUpperViewport(form);
                 Check(scan.Visible && !manual.Visible && !tape.Visible, "Scan should be the initial preset.");
                 Check(form.Controls.Find("scanResults", true).Single().Visible, "Scan results should be visible.");
+                var scanGrid = Field<TableLayoutPanel>(form, "_scanGrid");
+                var robotViewport = Field<CardGroupBox>(form, "_cardRobot").Parent!;
+                var resultsControl = (TabControl)form.Controls.Find("scanResults", true).Single();
+                Check(scanGrid.GetPositionFromControl(robotViewport) == new TableLayoutPanelCellPosition(1, 0)
+                    && scanGrid.GetPositionFromControl(resultsControl) == new TableLayoutPanelCellPosition(1, 1)
+                    && resultsToggle.Checked && resultsToggle.Visible,
+                    "Scan Robot must appear above the optional hits and activity panel.");
+                int[] enabledRows = scanGrid.GetRowHeights();
+                bool logging = Field<CheckBox>(form, "_chkLog").Checked;
+                resultsControl.SelectedIndex = 1;
+                resultsToggle.Checked = false;
+                Application.DoEvents();
+                int[] hiddenRows = scanGrid.GetRowHeights();
+                Check(!resultsControl.Visible && hiddenRows[1] == 0
+                    && hiddenRows[0] == enabledRows[0] + enabledRows[1]
+                    && Field<CheckBox>(form, "_chkLog").Checked == logging,
+                    "Hiding hits and activity gives all its space to Scan Robot without changing logging.");
+                spectrumToggle.Checked = false;
+                Application.DoEvents();
+                var previousSize = form.Size;
+                form.Size = new Size(1600, 1000);
+                Application.DoEvents();
+                Check(splitter.Panel2Collapsed && scanGrid.GetRowHeights()[1] == 0
+                    && scanGrid.GetRowHeights()[0] == scanGrid.ClientSize.Height,
+                    "Both hidden panels remain collapsed when the window is resized.");
+                form.Size = previousSize;
+                spectrumToggle.Checked = true;
+                Application.DoEvents();
+                Check(!splitter.Panel2Collapsed && scanGrid.GetRowHeights()[1] == 0,
+                    "Re-enabling spectrum does not reopen hidden hits and activity.");
+                Switch(form, OperatingMode.Manual);
+                Check(!resultsToggle.Visible, "Hits and activity toggle is limited to Scan mode.");
+                Switch(form, OperatingMode.Scan);
+                Check(!resultsToggle.Checked && !resultsControl.Visible && scanGrid.GetRowHeights()[1] == 0,
+                    "Switching modes preserves the hidden hits and activity panel.");
+                resultsToggle.Checked = true;
+                Application.DoEvents();
+                Check(resultsControl.Visible && resultsControl.SelectedIndex == 1
+                    && scanGrid.GetRowHeights().All(height => height > 0),
+                    "Re-enabling hits and activity restores its panel.");
                 var scanTabs = (TabControl)form.Controls.Find("scanControls", true).Single();
                 Check(scanTabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(
-                    new[] { "Radio", "Control & Range", "Detection & Behaviour", "Lockouts" }) &&
+                    new[] { "Radio", "Scan Manager", "Detection & Behaviour", "Lockouts" }) &&
                     scanTabs.SelectedIndex == 0, "Scan must open on the first, Radio tab.");
                 Check(scanTabs.TabPages[1].Controls[0].Controls.OfType<CardGroupBox>().Select(card => card.Name)
-                    .SequenceEqual(new[] { "scan-scan-control", "scan-scan-range" }) &&
+                    .SequenceEqual(new[] { "scan-scan-manager" }) &&
                     scanTabs.TabPages[2].Controls[0].Controls.OfType<CardGroupBox>().Select(card => card.Name)
                     .SequenceEqual(new[] { "scan-detection", "scan-behaviour" }),
-                    "Combined tabs must retain both corresponding cards.");
+                    "Scan Manager must combine control and range in one card.");
+                var manager = Field<CardGroupBox>(form, "_cardScanManager");
+                foreach (string field in new[] { "_btnScanToggle", "_btnRobotScan", "_btnResume", "_btnLockout",
+                    "_lblScanStatus", "_cmbMethod", "_numStart", "_numStop", "_numStep", "_lstPresets" })
+                {
+                    Control? parent = Field<Control>(form, field);
+                    while (parent != null && parent != manager) parent = parent.Parent;
+                    Check(parent == manager, $"{field} must be in Scan Manager.");
+                }
+                scanTabs.SelectedIndex = 1;
+                Application.DoEvents();
+                var startButton = Field<Button>(form, "_btnScanToggle");
+                var method = Field<ComboBox>(form, "_cmbMethod");
+                var startRange = Field<NumericUpDown>(form, "_numStart");
+                var presets = Field<CheckedPresetList>(form, "_lstPresets");
+                Check(startButton.PointToScreen(Point.Empty).Y < method.PointToScreen(Point.Empty).Y
+                    && method.PointToScreen(Point.Empty).Y < startRange.PointToScreen(Point.Empty).Y
+                    && startRange.PointToScreen(Point.Empty).Y < presets.PointToScreen(Point.Empty).Y,
+                    "Scan actions precede range controls and presets in the manager.");
                 Check(!ContainsType(form, "DashboardResizeHandle") && !ContainsType(form, "CardResizeGrip"),
                     "Presets must not install card resize handles.");
 
@@ -42,18 +101,27 @@ internal static class PresetLayoutChecks
                 scanDistance = SpectrumHeight(form);
                 var clips = Field<ListView>(form, "_lstRobotClips");
                 int clipsHeight = clips.Height;
-                var scanGrid = Field<TableLayoutPanel>(form, "_scanGrid");
-                int resultsHeight = scanGrid.GetRowHeights()[0];
-                int robotHeight = scanGrid.GetRowHeights()[1];
+                int resultsHeight = scanGrid.GetRowHeights()[1];
+                int robotHeight = scanGrid.GetRowHeights()[0];
                 int scanHeight = scan.Height;
                 spectrumToggle.Checked = false;
                 Application.DoEvents();
                 Check(splitter.Panel2Collapsed && scan.Bounds == splitter.Panel1.ClientRectangle &&
                     splitter.Panel1.Height == splitter.ClientSize.Height && clips.Height > clipsHeight,
                     "Disabling spectrum must immediately return its entire track to the scan workspace and clips.");
-                Check(scanGrid.GetRowHeights()[0] == resultsHeight &&
-                    scanGrid.GetRowHeights()[1] - robotHeight == scan.Height - scanHeight,
+                Check(scanGrid.GetRowHeights()[1] == resultsHeight &&
+                    scanGrid.GetRowHeights()[0] - robotHeight == scan.Height - scanHeight,
                     "All reclaimed spectrum height must go to the recent clips row.");
+                int robotWithResults = scanGrid.GetRowHeights()[0];
+                resultsToggle.Checked = false;
+                Application.DoEvents();
+                Check(scanGrid.GetRowHeights()[1] == 0
+                    && scanGrid.GetRowHeights()[0] == robotWithResults + resultsHeight,
+                    "Hiding hits and activity also expands Scan Robot when spectrum is disabled.");
+                resultsToggle.Checked = true;
+                Application.DoEvents();
+                Check(scanGrid.GetRowHeights()[1] == resultsHeight,
+                    "Re-enabling hits and activity restores its height with spectrum disabled.");
                 foreach (Size size in new[] { new Size(700, 500), new Size(1600, 1000) })
                 {
                     form.Size = size;
@@ -172,8 +240,8 @@ internal static class PresetLayoutChecks
             using (var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "dashboard-layout.json"))))
             {
                 var names = json.RootElement.EnumerateObject().Select(p => p.Name).Order().ToArray();
-                Check(names.SequenceEqual(new[] { "ManualSplitterDistance", "ScanSplitterDistance", "Version" }),
-                    "Saved layouts must contain only version and per-mode splitter distances.");
+                Check(names.SequenceEqual(new[] { "HiddenRecentClipColumns", "ManualSplitterDistance", "ScanSplitterDistance", "Version" }),
+                    "Saved layouts must contain per-mode splitter distances and recent clip column preferences.");
             }
             using (var form = CreateForm(directory))
             {

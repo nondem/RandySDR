@@ -69,6 +69,7 @@ namespace RandySDR
             {
                 if (_robot != null) _robot.ScreenerEnabled = _chkScreener.Checked;
             };
+            _chkScreener.Checked = true;
             screenerSettings.Click += (_, _) =>
             {
                 if (_robot == null) return;
@@ -76,9 +77,9 @@ namespace RandySDR
                 settings.ShowDialog(this);
             };
 
-            _lstRobotClips = NewRobotList(true, "Mark", 55, "Time", 80, "MHz", 90, "Class", 80, "Sec", 50, "Status", 120, "Category", 100, "Urgency", 70, "Band / Use", 165, "Transcript", 240, "Signal kind", 110, "Digital decode", 220);
+            _lstRobotClips = NewRobotList(true, "Mark", 55, "Time", 80, "MHz", 90, "Class", 80, "Sec", 50, "Status", 120, "Category", 100, "Urgency", 70, "Band / Use", 165, "Transcript", 240, "Signal kind", 110, "Digital decode", 220, "Clues", 170);
             string[] columnKeys = { "mark", "time", "frequency", "class", "duration", "status", "category",
-                "urgency", "band", "transcript", "signalKind", "digitalDecode" };
+                "urgency", "band", "transcript", "signalKind", "digitalDecode", "clues" };
             _robotClipColumnWidths = new int[_lstRobotClips.Columns.Count];
             _robotClipColumnsMenu = new ContextMenuStrip { Name = "recentClipColumnsMenu" };
             for (int i = 0; i < _lstRobotClips.Columns.Count; i++)
@@ -568,7 +569,7 @@ namespace RandySDR
             if (_inspectorDetails == null) return;
             string skips = _robot == null ? "" : string.Join("\r\n", _robot.Logger.GetLast(100)
                 .Where(e => e.Message.StartsWith("Automatically skipped ", StringComparison.Ordinal))
-                .Take(5).Select(e => $"{e.Timestamp.ToLocalTime():g}: {e.Message} - {e.Details}"));
+                .Take(5).Select(e => $"{AppTime.ToEastern(e.Timestamp):g}: {e.Message} - {e.Details}"));
             string recentSkips = "\r\n\r\nRecent skips:\r\n" + (skips.Length == 0 ? "None in recent log." : skips);
             var selected = _lstRobotClips.SelectedItems.Cast<ListViewItem>().FirstOrDefault();
             var clip = selected?.Tag is long id ? _robot?.Store.GetClip(id) : null;
@@ -579,13 +580,13 @@ namespace RandySDR
                 _inspectorDecode.Text = "No decode metadata available.";
                 return;
             }
-            _inspectorDetails.Text = $"{clip.StartUtc.ToLocalTime():g}\r\n{clip.Hz / 1e6:0.0000} MHz | {clip.Mode} | {clip.BandContext}\r\n" +
+            _inspectorDetails.Text = $"{AppTime.ToEastern(clip.StartUtc):g}\r\n{clip.Hz / 1e6:0.0000} MHz | {clip.Mode} | {clip.BandContext}\r\n" +
                 $"{clip.Class} | {clip.DurationSec:0.0} s | {clip.Status}\r\n\r\nSummary: {clip.Summary}\r\n\r\nTranscript: {clip.Transcript}" +
                 (clip.RejectedTranscript == null ? "" : $"\r\n\r\nFlagged transcript: {clip.RejectedTranscript}");
             var lockouts = _robot!.Store.Lockouts("suggested", "active").Where(l => l.Key == clip.Key).ToList();
             _inspectorDiagnostics.Text = $"End reason: {clip.EndReason}\r\nLockout ID: {clip.LockoutId?.ToString() ?? "none"}\r\n" +
                 (lockouts.Count == 0 ? "No active or suggested lockouts." :
-                    string.Join("\r\n", lockouts.Select(l => $"{l.Status}: {l.Reason} (until {l.ExpiresUtc.ToLocalTime():g})"))) + recentSkips;
+                    string.Join("\r\n", lockouts.Select(l => $"{l.Status}: {l.Reason} (until {AppTime.ToEastern(l.ExpiresUtc):g})"))) + recentSkips;
             SidecarDiagnostic? diagnostic = _robot.Logger.GetLastSidecarDiagnostic(clip.Id);
             string classifier = clip.SignalClassifierConfidence is double confidence
                 ? $"{clip.ClassifierSignalKind?.ToString() ?? "unknown"} {confidence:P0}" +
@@ -601,6 +602,7 @@ namespace RandySDR
                   $"Reason: {diagnostic.Reason ?? "none"}\r\n" +
                   $"Stdout tail:\r\n{diagnostic.StdoutTail}\r\nStderr tail:\r\n{diagnostic.StderrTail}";
             _inspectorDecode.Text = $"Signal kind: {clip.SignalKind?.ToString() ?? "not available"}\r\n" +
+                $"Clues: {(string.IsNullOrEmpty(clip.Clues) ? "none" : clip.Clues)}\r\n" +
                 $"Classifier: {classifier} | Clip duration: {clip.DurationSec:0.##} s\r\nProtocol / encryption / decode result:\r\n" +
                 (clip.DecodeSummary ?? "No decode metadata available.") + "\r\n\r\nLast sidecar diagnostic:\r\n" + diagnostics +
                 $"\r\n\r\nFull diagnostic log: {_robot.Logger.LogFilePath}";
@@ -653,6 +655,7 @@ namespace RandySDR
                 {
                     SignalKind.DataBurst => "Skipped: burst",
                     SignalKind.CarrierSpur => "Skipped: carrier",
+                    SignalKind.Noise => "Skipped: noise",
                     _ => "Skipped: non-voice"
                 },
                 _ => clip.Status
@@ -674,12 +677,20 @@ namespace RandySDR
                 _scanner.ResumeAfterAutomaticSkip();
                 _lblScreener.Text = "ScreenerBot filtered: " + reason;
             }
-            else if (_robotScanActive && _robot.EarlySkipDue && _scanner is { State: ScanState.Locked })
+            else if (_robotScanActive && _scanner is { State: ScanState.Locked })
             {
-                _robot.LogAutomaticSkip(_scanner.LockedHz, _robot.Recorder.SpeechSkipDue ? "no-speech" : "squelch-inactive");
-                _robot.EndRecording("early-skip");
-                _scanner.ResumeAfterAutomaticSkip();
+                // A channel that carries speech is not a repeat offender; its next skip starts at the short wait.
+                if (_robot.Recorder.HeardSpeech) _scanner.ForgetSkips(_scanner.LockedHz);
+                if (_robot.AutoReleaseReason is { } why)
+                {
+                    _robot.LogAutomaticSkip(_scanner.LockedHz, why);
+                    _robot.EndRecording("early-skip");
+                    if (why == "max-dwell") _scanner.ResumeAfterMaxDwell();
+                    else _scanner.ResumeAfterAutomaticSkip();
+                }
             }
+
+            while (_robot.TryTakeDigitalVoiceChannel(out double digitalHz)) _scanner?.ForgetSkips(digitalHz);
 
             var r = _robot.Recorder;
             if (r.ScreeningStatus is { } screening)
@@ -737,11 +748,11 @@ namespace RandySDR
                     {
                         var item = new ListViewItem(new[]
                         {
-                            "", c.StartUtc.ToLocalTime().ToString("HH:mm:ss"), (c.Hz / 1e6).ToString("0.0000"),
+                            "", AppTime.ToEastern(c.StartUtc).ToString("HH:mm:ss"), (c.Hz / 1e6).ToString("0.0000"),
                             (c.Starred ? "* " : "") + c.Class, c.DurationSec.ToString("0"), RobotClipStatus(c),
                             c.Category, c.Urgency.ToString(), TruncateRobotBandLabel(c.BandContext, _lstRobotClips.Font,
                                 _lstRobotClips.Columns[RobotBandColumn].Width), c.Transcript, c.SignalKind?.ToString() ?? "—",
-                            c.DecodeSummary ?? "—"
+                            c.DecodeSummary ?? "—", c.Clues ?? ""
                         }) { Tag = c.Id, ToolTipText = c.BandContext };
                         _lstRobotClips.Items.Add(item);
                         item.Checked = _markedClips.Contains(c.Id);

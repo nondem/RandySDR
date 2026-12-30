@@ -36,7 +36,7 @@ namespace RandySDR
             ("FM broadcast 88.1-107.9 / 200 kHz", 88.1, 107.9, 200, DemodulationMode.WideFm),
             ("Airband 118-137 / 25 kHz", 118, 137, 25, DemodulationMode.Am),
             ("NOAA weather 162.400-162.550 / 25 kHz", 162.4, 162.55, 25, DemodulationMode.NarrowFm),
-            ("Marine VHF 156-162.4 / 25 kHz", 156, 162.4, 25, DemodulationMode.NarrowFm),
+            (ScanSettings.MarineVhfPresetName, 156, 162.4, 25, DemodulationMode.NarrowFm),
             ("2 m ham 144-148 / 5 kHz", 144, 148, 5, DemodulationMode.NarrowFm),
             ("CB extended 225 channels", 26.065, 28.305, 10, DemodulationMode.Am),
             ("70 cm ham 430-450 / 5 kHz", 430, 450, 5, DemodulationMode.NarrowFm),
@@ -123,12 +123,14 @@ namespace RandySDR
             var btnRemoveLockout = NewButton("Remove selected");
             var btnClearLockouts = NewButton("Clear all");
 
-            // Each logical group is its own card so it can show an active / inactive state independently.
-            _cardRange = AddScanCard("Scan Range", Stack(
-                new Label { Text = "Band presets", AutoSize = true, Margin = new Padding(0, 2, 0, 2) },
-                _lstPresets,
+            _cardScanManager = AddScanCard("Scan Manager", Stack(
+                ButtonRow(_btnScanToggle, _btnRobotScan),
+                ButtonRow(_btnResume, _btnLockout),
+                _lblScanStatus,
                 FieldRow(("Scan method", _cmbMethod)),
-                FieldRow(("Start (MHz)", _numStart), ("Stop (MHz)", _numStop), ("Step (kHz)", _numStep))));
+                FieldRow(("Start (MHz)", _numStart), ("Stop (MHz)", _numStop), ("Step (kHz)", _numStep)),
+                new Label { Text = "Band presets", AutoSize = true, Margin = new Padding(0, 2, 0, 2) },
+                _lstPresets));
             _cardDetect = AddScanCard("Detection", Stack(
                 OptionRow(_chkAutoThreshold, "Auto trim (dB)", _numAutoTrim),
                 Stack(_lblThreshold, _trackThreshold),
@@ -138,9 +140,6 @@ namespace RandySDR
                 ("Hold / drop time (s)", _numHold), ("Settle time (ms)", _numSettle));
             _cardBehave = AddScanCard("Behaviour", Stack(behaveRow,
                 FieldRow(("Discard I/Q buffers", _numDiscardBuffers), ("Path-change extra (ms)", _numPathSettle)), checks));
-            _cardControl = AddScanCard("Scan Control", Stack(
-                ButtonRow(_btnScanToggle, _btnRobotScan),
-                ButtonRow(_btnResume, _btnLockout), _lblScanStatus));
             _cardGraph = AddScanCard("Activity Graph", _scanGraph, 50);
             _cardLog = AddScanCard("Detection Log", ListSection(null, _lstLog, btnClearLog, btnSaveLog), 25);
             _cardLock = AddScanCard("Locked-out Frequencies", ListSection("Skipped by the scanner", _lstLockouts, btnRemoveLockout, btnClearLockouts), 25);
@@ -188,7 +187,7 @@ namespace RandySDR
             UpdateScanUi();
         }
 
-        private CardGroupBox _cardRange = null!, _cardDetect = null!, _cardBehave = null!, _cardControl = null!,
+        private CardGroupBox _cardScanManager = null!, _cardDetect = null!, _cardBehave = null!,
             _cardGraph = null!, _cardLog = null!, _cardLock = null!;
 
         private CardGroupBox AddScanCard(string title, Control content, float weight = 0)
@@ -486,25 +485,26 @@ namespace RandySDR
 
         private void ToggleScan(bool useRobot)
         {
+            CancelReceiverRecovery();
             if (_scanner != null && _scanner.State != ScanState.Idle)
             {
                 if (_robotScanActive == useRobot) StopScan();
                 return;
             }
 
+            string? error = TryStartScan(useRobot);
+            if (error != null)
+                MessageBox.Show(this, error, "Scanner", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        /// <summary>Starts a scan from idle. Returns why it could not start, or null.</summary>
+        private string? TryStartScan(bool useRobot)
+        {
             if (useRobot && _robot == null)
-            {
-                MessageBox.Show(this, "The scan robot is unavailable. You can still start a normal scan.", "Scanner",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
+                return "The scan robot is unavailable. You can still start a normal scan.";
 
             if (_pipeline == null || !btnStop.Enabled)
-            {
-                MessageBox.Show("Open the device and press Start (receiving) before scanning.", "Scanner",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
+                return "Open the device and press Start (receiving) before scanning.";
 
             ReadScanSettingsFromUi();
             _scanner ??= CreateScanner();
@@ -521,16 +521,17 @@ namespace RandySDR
                 if (useRobot) _robot!.DetachScanner(_scanner);
                 _robotScanActive = false;
                 UpdateScanUi();
-                MessageBox.Show(error, "Scanner", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                return error;
             }
 
             if (_scanSettings.AutoSelectMode) SelectModeForBand(_scanner.CurrentRange!.StartMHz);
             _noiseFloorDb = float.NaN;
             ApplyLinkedSquelch();
             _scanTimer.Start();
+            KeepSystemAwake(true);
             RefreshScanMute();
             UpdateScanUi();
+            return null;
         }
 
         private SignalScanner CreateScanner()
@@ -545,17 +546,27 @@ namespace RandySDR
                 InvalidateSquelchCalibration();
                 if (_scanSettings.AutoSelectMode) SelectModeForRange(range.StartMHz, range);
             };
-            sc.StreamProblem += (message, fatal) =>
-            {
-                if (fatal) StopScan();
-                lblStatus.Text = message;
-                lblStatus.ForeColor = fatal ? Color.Red : Color.Orange;
-            };
+            sc.StreamProblem += OnStreamProblem;
             return sc;
+        }
+
+        private void OnStreamProblem(string message, bool fatal)
+        {
+            _robot?.Logger.LogWarn("Receiver", message);
+            if (fatal)
+            {
+                bool robotScan = _robotScanActive;
+                StopScan();
+                BeginReceiverRecovery(robotScan);
+                return;
+            }
+            lblStatus.Text = message;
+            lblStatus.ForeColor = Color.Orange;
         }
 
         private void StopScan()
         {
+            CancelReceiverRecovery();
             if (_scanner == null || _scanner.State == ScanState.Idle)
                 return;
 
@@ -564,6 +575,7 @@ namespace RandySDR
             if (_robotScanActive) _robot?.DetachScanner(_scanner);
             _robotScanActive = false;
             _scanTimer.Stop();
+            KeepSystemAwake(false);
             _scanRangeError = null;
             RefreshScanMute();
             _sdr?.SetTunerBandwidth((uint)numTunerBandwidth.Value * 1000);
@@ -593,7 +605,7 @@ namespace RandySDR
 
             if (_scanSettings.LogDetections)
             {
-                var entry = new ScanDetectionLogEntry(DateTime.Now, (double)mhz, db, GetDemodulationMode().ToString(), channel);
+                var entry = new ScanDetectionLogEntry(AppTime.Now, (double)mhz, db, GetDemodulationMode().ToString(), channel);
                 try
                 {
                     _scanLog ??= new ScanDetectionLog(Path.Combine(LayoutDirectory, "scan-logs"));
@@ -660,8 +672,7 @@ namespace RandySDR
 
             // Visual indicator: red border when locked
             bool isLocked = state == ScanState.Locked;
-            _cardControl.CustomBorderColor = isLocked ? Color.Red : null;
-            _cardRange.CustomBorderColor = isLocked ? Color.Red : null;
+            _cardScanManager.CustomBorderColor = isLocked ? Color.Red : null;
             _cardDetect.CustomBorderColor = isLocked ? Color.Red : null;
             _cardBehave.CustomBorderColor = isLocked ? Color.Red : null;
 
@@ -692,7 +703,7 @@ namespace RandySDR
         /// <summary>Lights up cards whose controls are usable right now and dims the rest.</summary>
         private void UpdateCardStates()
         {
-            if (_cardRange == null) return;
+            if (_cardScanManager == null) return;
             bool open = btnClose.Enabled;
             bool receiving = btnStop.Enabled;
             var state = _scanner?.State ?? ScanState.Idle;
@@ -714,10 +725,9 @@ namespace RandySDR
 
             bool usable = receiving || running;
             string wait = "START RECEIVING";
-            Set(_cardRange, usable, running ? "LIVE" : usable ? null : wait, running ? blue : null);
             Set(_cardDetect, usable, usable ? (_chkAutoThreshold.Checked ? "AUTO" : "MANUAL") : wait, usable ? blue : null);
             Set(_cardBehave, usable, usable ? null : wait);
-            Set(_cardControl, usable,
+            Set(_cardScanManager, usable,
                 state == ScanState.Locked ? "LOCKED ON SIGNAL" : running ? "SCANNING" : usable ? "IDLE" : wait,
                 state == ScanState.Locked ? green : running ? blue : usable ? CardGroupBox.InactiveBadgeColor : null);
             Set(_cardGraph, running, running ? "LIVE" : "NOT SCANNING");
@@ -728,9 +738,9 @@ namespace RandySDR
             bool hasLock = _lstLockouts.Items.Count > 0;
             Set(_cardLock, usable || hasLock, hasLock ? $"{_lstLockouts.Items.Count} SKIPPED" : null);
 
-            _cardRange.Enabled = true;
+            _cardScanManager.Enabled = true;
             if (!_layoutReady) return;
-            var deviceCards = new[] { _cardRange, _cardDetect, _cardBehave, _cardControl };
+            var deviceCards = new[] { _cardScanManager, _cardDetect, _cardBehave };
             foreach (var c in deviceCards)
                 if (c != null)
                     foreach (Control child in c.Controls)

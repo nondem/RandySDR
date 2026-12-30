@@ -6,7 +6,7 @@ namespace RandySDR
 {
     public sealed record ClipInfo(long LockId, double Hz, string Mode, double StrengthDb, double? ScanStepHz = null);
 
-    public enum SignalKind { Unknown, AnalogVoice, DigitalVoice, DataBurst, CarrierSpur }
+    public enum SignalKind { Unknown, AnalogVoice, DigitalVoice, DataBurst, CarrierSpur, Noise }
 
     public sealed record ClipResult(
         ClipInfo Info, string Path, DateTime StartUtc, double DurationSec, double OpenSec,
@@ -22,6 +22,7 @@ namespace RandySDR
         private sealed record Item(Kind Kind, float[]? Audio = null, bool SquelchOpen = true, ClipInfo? Info = null, string? Reason = null, ManualResetEventSlim? Done = null, double? ScreenerSeconds = null,
             BufferedAudio[]? PreRoll = null, DateTime? StartUtc = null, double ConfirmationSeconds = 0, long DroppedAtStart = 0);
         private sealed record ScreeningState(long LockId, string Status, string? Reason);
+        private sealed record ActivityState(long LockId, bool HeardSpeech, double SecondsWithoutSpeech);
 
         private readonly BlockingCollection<Item> _queue = new(new ConcurrentQueue<Item>());
         private readonly Thread _thread;
@@ -51,6 +52,8 @@ namespace RandySDR
         private bool _lastAudioWasOpen;
         private ScreenerDetector? _screener;
         private volatile ScreeningState? _screening;
+        private SpeechActivityTracker? _activity;
+        private volatile ActivityState? _activityState;
         private DateTime _nextDiskRetry;
         private List<BufferedAudio>? _pendingStart;
         private long _pendingLiveSamples;
@@ -67,6 +70,7 @@ namespace RandySDR
         private long _openSamplesLive;
         private long _droppedAtLock;
         private long _currentLockId;
+        private long _staleLockId = -1;
         private long _pendingAudioBlocks;
         private int _audioSubmission;
         private volatile bool _speechSkipDue;
@@ -89,6 +93,15 @@ namespace RandySDR
         public string? DiscardError => _discardError;
         public bool SpeechSkipDue => _lockActive && _speechSkipEligible && _speechSkipDue && Interlocked.Read(ref _pendingAudioBlocks) == 0
             && Interlocked.Read(ref _dropped) == Interlocked.Read(ref _droppedAtLock);
+        /// <summary>The screener heard only junk for a long stretch; leave the channel but keep the clip.</summary>
+        public bool StaleInterferenceDue => _lockActive && !_captureInterrupted
+            && _staleLockId == Interlocked.Read(ref _currentLockId);
+        /// <summary>Speech has been positively identified at least once during this lock.</summary>
+        public bool HeardSpeech => _lockActive && _activityState is { HeardSpeech: true } state
+            && state.LockId == Interlocked.Read(ref _currentLockId);
+        public bool NoSpeechFor(double seconds) => _lockActive && !_captureInterrupted
+            && _activityState is { } state && state.LockId == Interlocked.Read(ref _currentLockId)
+            && state.SecondsWithoutSpeech >= seconds;
         public string? ScreeningStatus => _lockActive && _screening is { } state
             && state.LockId == Interlocked.Read(ref _currentLockId)
                 ? _captureInterrupted ? "continuing: receiver retuned"
@@ -319,6 +332,7 @@ namespace RandySDR
                             _info = item.Info;
                             _speechDetector = new SpeechSkipDetector(SampleRate);
                             _closedSquelchDetector = new SpeechSkipDetector(SampleRate);
+                            _activity = new SpeechActivityTracker(SampleRate);
                             _lastAudioWasOpen = false;
                             _screener = item.ScreenerSeconds is double seconds ? new ScreenerDetector(SampleRate, seconds) : null;
                             _nextDiskRetry = DateTime.MinValue;
@@ -335,6 +349,7 @@ namespace RandySDR
                             _info = null;
                             _speechDetector = null;
                             _closedSquelchDetector = null;
+                            _activity = null;
                             _screener = null;
                             _speechSkipDue = false;
                             break;
@@ -400,8 +415,9 @@ namespace RandySDR
             if (DateTime.UtcNow < _nextDiskRetry) return;
             if (!DiskOk(out var why)) { LastError = why; _segmentOpen = false; _nextDiskRetry = DateTime.UtcNow.AddSeconds(5); return; }
             _segStart = startUtc ?? DateTime.UtcNow;
-            string dir = Path.Combine(_folder(), DateTime.Now.ToString("yyyy-MM-dd"));
-            string name = $"{DateTime.Now:yyyyMMdd_HHmmss}_{_info.Hz / 1e6:000.0000}_{_info.Mode}_{_info.LockId}_{Guid.NewGuid():N}.wav";
+            var now = AppTime.Now;
+            string dir = Path.Combine(_folder(), now.ToString("yyyy-MM-dd"));
+            string name = $"{now:yyyyMMdd_HHmmss}_{_info.Hz / 1e6:000.0000}_{_info.Mode}_{_info.LockId}_{Guid.NewGuid():N}.wav";
             _writer = new WavClipWriter(Path.Combine(dir, name), SampleRate);
             LastError = null;
             _openSamples = 0;
@@ -419,9 +435,16 @@ namespace RandySDR
             }
             var data = audio;
 
+            if (_activity != null && !_captureInterrupted)
+            {
+                _activity.Add(data);
+                _activityState = new ActivityState(_info.LockId, _activity.HeardSpeech, _activity.SecondsWithoutSpeech);
+            }
+
             if (_screener != null && !_captureInterrupted)
             {
                 _screener.Add(data);
+                _staleLockId = _screener.Stale ? _info.LockId : -1;
                 if (_info.LockId == Interlocked.Read(ref _currentLockId))
                     _screening = new ScreeningState(_info.LockId, _screener.Status, _screener.Reason);
             }

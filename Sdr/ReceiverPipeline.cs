@@ -141,7 +141,9 @@ namespace RandySDR
             return true;
         }
 
-        /// <summary>Stops DSP first, then the USB reader, so the device is never read after this returns.</summary>
+        internal bool ReaderBlocked => _usbBuffer.ReaderBlocked;
+
+        /// <summary>Stops DSP first, then the USB reader. Check <see cref="ReaderBlocked"/> before closing the device.</summary>
         public void Stop()
         {
             _dspRunning = false;

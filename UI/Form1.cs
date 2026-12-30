@@ -205,7 +205,13 @@ namespace RandySDR
             return RtlSdrWrapper.GetConnectedDevices();
         }
 
-        private void Form1_Load(object sender, EventArgs e) => FitToScreen();
+        private void Form1_Load(object sender, EventArgs e)
+        {
+            FitToScreen();
+            // A layout directory is only supplied by test harnesses, which must not touch real hardware.
+            if (_layoutDirectory == null && btnOpen.Enabled)
+                BeginInvoke(() => btnOpen_Click(this, EventArgs.Empty));
+        }
 
         private void numFrequency_Load(object sender, EventArgs e)
         {

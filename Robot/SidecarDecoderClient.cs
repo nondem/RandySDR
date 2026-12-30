@@ -13,6 +13,7 @@ namespace RandySDR
     {
         private const string ClipPathToken = "{clipPath}";
         private const string SampleRateToken = "{sampleRate}";
+        private const string VoicePathToken = "{voicePath}";
         private static readonly Regex AnsiEscape = new(@"\x1B\[[0-?]*[ -/]*[@-~]", RegexOptions.Compiled);
         private readonly Func<RobotConfig> _getConfig;
         private readonly Action<SidecarDiagnostic>? _logDiagnostic;
@@ -52,10 +53,11 @@ namespace RandySDR
         public static string GetPresetArguments(SidecarProfile profile) => profile switch
         {
             SidecarProfile.Custom => ClipPathToken,
-            SidecarProfile.DsdFme => $"-i \"{ClipPathToken}\" -o null -s {SampleRateToken}",
+            // DSD-FME synthesizes only silence with "-o null"; "-o -" streams audio to stdout instead of the speakers.
+            SidecarProfile.DsdFme => $"-i \"{ClipPathToken}\" -o - -s {SampleRateToken} -w \"{VoicePathToken}\"",
             SidecarProfile.MultimonNg =>
                 $"-c -e -u -a POCSAG512 -a POCSAG1200 -a POCSAG2400 -a FLEX -a FLEX_NEXT " +
-                $"-a AFSK1200 -a AFSK2400 -a AFSK2400_2 -a AFSK2400_3 -a DTMF --json -t wav \"{ClipPathToken}\"",
+                $"-a AFSK1200 -a AFSK2400 -a AFSK2400_2 -a AFSK2400_3 -a DTMF --json -t raw \"{ClipPathToken}\"",
             _ => throw new ArgumentOutOfRangeException(nameof(profile))
         };
 
@@ -103,15 +105,13 @@ namespace RandySDR
                 string inputPath = wavPath;
                 if (settings.Profile is SidecarProfile.DsdFme or SidecarProfile.MultimonNg)
                 {
-                    ReadWavMetadata(wavPath, diagnostic, temporary: false);
+                    ReadWavMetadata(wavPath, diagnostic);
                     if (settings.Profile == SidecarProfile.DsdFme)
                         ValidateDsdFmeInput(wavPath);
                     else
                     {
-                        temporaryInputPath = PrepareMultimonNgInput(wavPath);
-                        diagnostic.TemporaryWavCreated = true;
+                        temporaryInputPath = PrepareMultimonNgInput(wavPath, diagnostic);
                         inputPath = temporaryInputPath;
-                        ReadWavMetadata(inputPath, diagnostic, temporary: true);
                     }
                 }
 
@@ -152,23 +152,82 @@ namespace RandySDR
                 RedirectStandardError = true,
                 CreateNoWindow = true
             };
-            foreach (string argument in TokenizeArguments(settings.Arguments))
+            IReadOnlyList<string> template = TokenizeArguments(settings.Arguments);
+            bool audioOnStdout = false;
+            string? voicePath = null;
+            if (settings.Profile == SidecarProfile.DsdFme)
+            {
+                audioOnStdout = template.Zip(template.Skip(1)).Any(pair => pair is ("-o", "-"));
+                if (template.Any(token => token.Contains(VoicePathToken, StringComparison.Ordinal)))
+                    voicePath = Path.Combine(Path.GetTempPath(), "RandySDR-voice-" + Guid.NewGuid().ToString("N") + ".wav");
+            }
+            foreach (string argument in template)
             {
                 string resolved = argument;
                 if (settings.Profile == SidecarProfile.DsdFme)
                     resolved = resolved.Replace(SampleRateToken,
                         diagnostic.InputSampleRate!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
                         StringComparison.Ordinal);
+                // The temporary input is headerless PCM; also covers saved templates that still say "-t wav".
+                if (settings.Profile == SidecarProfile.MultimonNg && resolved == "wav"
+                    && startInfo.ArgumentList.LastOrDefault() == "-t")
+                    resolved = "raw";
+                if (voicePath != null)
+                    resolved = resolved.Replace(VoicePathToken, voicePath, StringComparison.Ordinal);
                 startInfo.ArgumentList.Add(resolved.Replace(ClipPathToken, wavPath, StringComparison.Ordinal));
             }
             diagnostic.Arguments = SanitizeArguments(startInfo.ArgumentList);
 
+            bool keepVoice = false;
+            try
+            {
+                DigitalDecodeResult? decoded = await RunProcessAsync(config, settings, startInfo, audioOnStdout,
+                    diagnostic, cancellationToken).ConfigureAwait(false);
+                if (voicePath != null && decoded is { Quality: DigitalDecodeQuality.Decoded, IsEncrypted: false }
+                    && HasAudio(voicePath))
+                {
+                    keepVoice = true;
+                    return decoded with { VoiceWavPath = voicePath };
+                }
+                return decoded;
+            }
+            finally
+            {
+                if (!keepVoice && voicePath != null && File.Exists(voicePath))
+                    File.Delete(voicePath);
+            }
+        }
+
+        private static bool HasAudio(string path)
+        {
+            if (!File.Exists(path)) return false;
+            try
+            {
+                using var reader = new WaveFileReader(path);
+                var buffer = new byte[8192];
+                int count;
+                while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
+                    if (buffer.AsSpan(0, count).IndexOfAnyExcept((byte)0) >= 0) return true;
+                return false;
+            }
+            catch (Exception ex) when (ex is IOException or ArgumentException or FormatException or InvalidDataException)
+            {
+                return false;
+            }
+        }
+
+        private static async Task<DigitalDecodeResult?> RunProcessAsync(RobotConfig config, SidecarSettings settings,
+            ProcessStartInfo startInfo, bool audioOnStdout, SidecarDiagnostic diagnostic,
+            CancellationToken cancellationToken)
+        {
             using var process = new Process { StartInfo = startInfo };
             if (!process.Start())
                 throw new InvalidOperationException("The digital decoder process did not start.");
             diagnostic.ProcessStarted = true;
 
-            Task<string> stdoutTask = ReadProcessOutputAsync(process.StandardOutput.BaseStream);
+            Task<string> stdoutTask = audioOnStdout
+                ? DiscardOutputAsync(process.StandardOutput.BaseStream)
+                : ReadProcessOutputAsync(process.StandardOutput.BaseStream);
             Task<string> stderrTask = ReadProcessOutputAsync(process.StandardError.BaseStream);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(config.DigitalDecoderTimeoutSeconds));
@@ -213,12 +272,6 @@ namespace RandySDR
             diagnostic.StderrTail = SanitizeTail(stderr, removeBannerArt: true);
             cancellationToken.ThrowIfCancellationRequested();
             string output = stdout + Environment.NewLine + stderr;
-            if (settings.Profile == SidecarProfile.MultimonNg && LooksLikeMissingSox(output))
-            {
-                diagnostic.Outcome = "MissingSox";
-                throw new DigitalDecoderException(DigitalDecodeFailure.UnsupportedInput,
-                    "Multimon-NG WAV input requires working SoX support.");
-            }
             if (process.ExitCode != 0)
             {
                 diagnostic.Outcome = "NonZeroExit";
@@ -273,11 +326,24 @@ namespace RandySDR
             const string crcErrorPattern = @"\bCRC\s*(?:[:=]\s*)?(?:ERR(?:OR)?|FAIL(?:ED)?)\b";
             const string crcValidPattern = @"\bCRC\s*(?:[:=]\s*)?(?:OK|PASS(?:ED)?|GOOD|VALID)\b";
             bool crcError = Regex.IsMatch(text, crcErrorPattern, RegexOptions.IgnoreCase);
-            string metadataText = crcError
-                ? string.Join("\n", text.Split('\n').Where(line =>
-                    Regex.IsMatch(line, crcValidPattern, RegexOptions.IgnoreCase)
-                    && !Regex.IsMatch(line, crcErrorPattern, RegexOptions.IgnoreCase)))
-                : text;
+            string metadataText = text;
+            if (crcError)
+            {
+                // Real DMR/NXDN traffic has occasional CRC errors but never prints "CRC OK". A code repeated on
+                // several error-free sync lines is as trustworthy; noise does not repeat one.
+                string[] lines = text.Split('\n');
+                string[] clean = lines.Where(line => !Regex.IsMatch(line, crcErrorPattern, RegexOptions.IgnoreCase)
+                    && !line.Contains("FEC ERR", StringComparison.OrdinalIgnoreCase)).ToArray();
+                static string SyncCode(string line) => Regex.Match(line,
+                    @"sync:.*\b(?:Color\s*Code|NAC(?:/CC)?|RAN)\s*[=:]?\s*([0-9A-F]+)",
+                    RegexOptions.IgnoreCase).Groups[1].Value;
+                var common = clean.Select(SyncCode).Where(code => code.Length > 0).GroupBy(code => code)
+                    .OrderByDescending(group => group.Count()).FirstOrDefault();
+                metadataText = string.Join("\n", common?.Count() >= 3
+                    // A corrupted line must not supply a different code than the established one.
+                    ? clean.Where(line => SyncCode(line) is var code && (code.Length == 0 || code == common.Key))
+                    : clean.Where(line => Regex.IsMatch(line, crcValidPattern, RegexOptions.IgnoreCase)));
+            }
             string protocolText = string.IsNullOrWhiteSpace(metadataText) ? text : metadataText;
             DigitalProtocol protocol = Regex.IsMatch(protocolText, @"\bDMR\b", RegexOptions.IgnoreCase)
                 ? DigitalProtocol.DMR
@@ -288,11 +354,15 @@ namespace RandySDR
                         : Regex.IsMatch(protocolText, @"\bYSF\b|Yaesu System Fusion", RegexOptions.IgnoreCase)
                             ? DigitalProtocol.YSF : DigitalProtocol.Unknown;
 
-            string? colorCodeOrNac = protocol == DigitalProtocol.P25
-                ? Capture(metadataText, @"\bNAC\s*(?:=|:|\[)?\s*(0x[0-9A-F]+|\d+)")
-                    ?? Capture(metadataText, @"\bColor\s*Code\s*(?:=|:|\[)?\s*(0x[0-9A-F]+|\d+)")
-                : Capture(metadataText, @"\bColor\s*Code\s*(?:=|:|\[)?\s*(0x[0-9A-F]+|\d+)")
-                    ?? Capture(metadataText, @"\bNAC\s*(?:=|:|\[)?\s*(0x[0-9A-F]+|\d+)");
+            // DSD-FME prints P25 NACs as hex ("NAC/CC: 29A"); noise matches report a NAC without a known protocol.
+            const string nacPattern = @"\bNAC(?:/CC)?\s*(?:=|:|\[)?\s*(0x[0-9A-F]+|[0-9A-F]+)\b";
+            const string colorCodePattern = @"\bColor\s*Code\s*(?:=|:|\[)?\s*(0x[0-9A-F]+|\d+)";
+            string? colorCodeOrNac = protocol switch
+            {
+                DigitalProtocol.Unknown => null,
+                DigitalProtocol.P25 => Capture(metadataText, nacPattern) ?? Capture(metadataText, colorCodePattern),
+                _ => Capture(metadataText, colorCodePattern) ?? Capture(metadataText, nacPattern)
+            };
             int? slot = int.TryParse(Capture(metadataText, @"\bSLOT\s*(?:=|:)?\s*(\d+)", 1), out int parsedSlot)
                 ? parsedSlot : null;
             string? talkgroupOrId = Capture(metadataText,
@@ -300,12 +370,16 @@ namespace RandySDR
             bool encrypted = Regex.IsMatch(metadataText,
                 @"(?<!un)\bencrypted\b|\bencryption\s+(?:enabled|on)\b|\bprivacy\s+(?:enabled|on)\b",
                 RegexOptions.IgnoreCase);
-            string? algorithm = Capture(metadataText, @"\bALG(?:ID)?\s*(?:=|:|\[)\s*(0x[0-9A-F]+|\d+)");
-            if (!encrypted && algorithm != null)
+            if (!encrypted)
             {
-                string hex = algorithm.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? algorithm[2..] : algorithm;
-                encrypted = int.TryParse(hex, System.Globalization.NumberStyles.HexNumber,
-                    System.Globalization.CultureInfo.InvariantCulture, out int algorithmId) && algorithmId != 0;
+                // 0 and P25's 0x80 both mean unencrypted. Weak signals garble some headers, so take the majority.
+                int[] algorithms = Regex.Matches(metadataText,
+                        @"\bALG(?:\s*ID)?\s*(?:=|:|\[)\s*(?:0x)?([0-9A-F]+)\b", RegexOptions.IgnoreCase)
+                    .Select(match => int.TryParse(match.Groups[1].Value, System.Globalization.NumberStyles.HexNumber,
+                        System.Globalization.CultureInfo.InvariantCulture, out int id) ? id : 0)
+                    .ToArray();
+                int clear = algorithms.Count(id => id == 0 || id == 0x80 && protocol == DigitalProtocol.P25);
+                encrypted = algorithms.Length - clear > clear;
             }
 
             bool validMetadata = colorCodeOrNac != null || talkgroupOrId != null || encrypted;
@@ -323,6 +397,10 @@ namespace RandySDR
                     : "Partial sync; no validated frame metadata.",
                 _ => "No valid frame or sync metadata detected."
             };
+            // A lone "VOICE"/VC1 line is usually a corrupted burst; a real call runs through VC2-VC6.
+            if (quality == DigitalDecodeQuality.Decoded && Regex.IsMatch(text, @"\bCSBK\b")
+                && !Regex.IsMatch(text, @"\bVC[2-6]\b|\bVLC\b"))
+                summary += " Control/data frames only; no voice traffic.";
             return new DigitalDecodeResult(protocol, colorCodeOrNac, slot, talkgroupOrId, encrypted,
                 summary, quality);
         }
@@ -537,11 +615,12 @@ namespace RandySDR
             return DigitalProtocol.Unknown;
         }
 
-        private static string PrepareMultimonNgInput(string wavPath)
+        // Multimon-NG reads WAV through an external SoX, which silently yields no audio; raw 22.05 kHz s16le is read directly.
+        private static string PrepareMultimonNgInput(string wavPath, SidecarDiagnostic diagnostic)
         {
             if (!File.Exists(wavPath))
                 throw new DigitalDecoderException(DigitalDecodeFailure.UnsupportedInput, "The WAV clip is unavailable.");
-            string temporaryPath = Path.Combine(Path.GetTempPath(), "RandySDR-multimon-" + Guid.NewGuid().ToString("N") + ".wav");
+            string temporaryPath = Path.Combine(Path.GetTempPath(), "RandySDR-multimon-" + Guid.NewGuid().ToString("N") + ".raw");
             try
             {
                 using (var source = new WaveFileReader(wavPath))
@@ -555,7 +634,18 @@ namespace RandySDR
                 ISampleProvider provider = audio;
                 if (audio.WaveFormat.SampleRate != 22_050)
                     provider = new WdlResamplingSampleProvider(provider, 22_050);
-                WaveFileWriter.CreateWaveFile16(temporaryPath, provider);
+                var pcm = new SampleToWaveProvider16(provider);
+                using (var output = File.Create(temporaryPath))
+                {
+                    var buffer = new byte[8192];
+                    int count;
+                    while ((count = pcm.Read(buffer, 0, buffer.Length)) > 0)
+                        output.Write(buffer, 0, count);
+                    diagnostic.TemporaryWavCreated = true;
+                    diagnostic.TemporarySampleRate = 22_050;
+                    diagnostic.TemporaryChannels = 1;
+                    diagnostic.TemporaryDurationSeconds = output.Length / (22_050d * 2);
+                }
                 return temporaryPath;
             }
             catch (DigitalDecoderException)
@@ -578,6 +668,12 @@ namespace RandySDR
         [DllImport("kernel32.dll")]
         private static extern uint GetOEMCP();
 
+        private static async Task<string> DiscardOutputAsync(Stream stream)
+        {
+            await stream.CopyToAsync(Stream.Null).ConfigureAwait(false);
+            return "";
+        }
+
         private static async Task<string> ReadProcessOutputAsync(Stream stream)
         {
             using var buffer = new MemoryStream();
@@ -595,25 +691,16 @@ namespace RandySDR
             catch (DecoderFallbackException) { return fallback.GetString(bytes); }
         }
 
-        private static void ReadWavMetadata(string path, SidecarDiagnostic diagnostic, bool temporary)
+        private static void ReadWavMetadata(string path, SidecarDiagnostic diagnostic)
         {
             if (!File.Exists(path))
                 throw new DigitalDecoderException(DigitalDecodeFailure.UnsupportedInput, "The WAV clip is unavailable.");
             try
             {
                 using var reader = new WaveFileReader(path);
-                if (temporary)
-                {
-                    diagnostic.TemporarySampleRate = reader.WaveFormat.SampleRate;
-                    diagnostic.TemporaryChannels = reader.WaveFormat.Channels;
-                    diagnostic.TemporaryDurationSeconds = reader.TotalTime.TotalSeconds;
-                }
-                else
-                {
-                    diagnostic.InputSampleRate = reader.WaveFormat.SampleRate;
-                    diagnostic.InputChannels = reader.WaveFormat.Channels;
-                    diagnostic.InputDurationSeconds = reader.TotalTime.TotalSeconds;
-                }
+                diagnostic.InputSampleRate = reader.WaveFormat.SampleRate;
+                diagnostic.InputChannels = reader.WaveFormat.Channels;
+                diagnostic.InputDurationSeconds = reader.TotalTime.TotalSeconds;
             }
             catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException or InvalidDataException)
             {
@@ -696,11 +783,6 @@ namespace RandySDR
 
         private static bool LooksLikeUnsupportedInput(string output) =>
             Regex.IsMatch(output, @"unsupported\s+(?:audio|input|wav)|invalid\s+wav|unsupported\s+sample\s+rate",
-                RegexOptions.IgnoreCase);
-
-        private static bool LooksLikeMissingSox(string output) =>
-            Regex.IsMatch(output,
-                @"(?:sox[^\r\n]*(?:not found|not recognized|no such file|missing|failed|cannot|error)|(?:cannot|failed|unable|missing|without)[^\r\n]*sox|(?:wav|file input)[^\r\n]*(?:requires|needs)[^\r\n]*sox)",
                 RegexOptions.IgnoreCase);
     }
 }

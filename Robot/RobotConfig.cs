@@ -22,6 +22,10 @@ namespace RandySDR
         public bool SpeechEarlySkip { get; set; }
         public double SpeechEarlySkipSeconds { get; set; } = 10;
         public double ScreenerSeconds { get; set; } = 4;
+        /// <summary>ScreenerBot leaves a channel after this long without identifiable speech; 0 disables.</summary>
+        public double NoSpeechReleaseSeconds { get; set; } = 30;
+        /// <summary>ScreenerBot takes a break from a channel held this long, even with speech; 0 disables.</summary>
+        public double MaxDwellSeconds { get; set; } = 180;
         public double TriageMinSpeechSeconds { get; set; } = 1.0;
         public double TriageMinSpeechRatio { get; set; } = 0.20;
         public double TriageMaxCarrierRatio { get; set; } = 0.05;
@@ -57,10 +61,10 @@ namespace RandySDR
         public string DsdFmeExecutablePath { get; set; } = "";
         public string MultimonNgExecutablePath { get; set; } = "";
         public SidecarProfile SidecarProfile { get; set; } = global::RandySDR.SidecarProfile.Custom;
-        /// <summary>Default route arguments; DSD-FME also supports the {sampleRate} WAV-rate token.</summary>
+        /// <summary>Default route arguments; DSD-FME also supports the {sampleRate} and {voicePath} tokens.</summary>
         public string DigitalDecoderArguments { get; set; } = "{clipPath}";
         public int DigitalDecoderTimeoutSeconds { get; set; } = 30;
-        public double DigitalDecoderMinConfidence { get; set; } = 0.67;
+        public double DigitalDecoderMinConfidence { get; set; } = SignalClassifier.DigitalVoiceConfidence;
 
         public static string? ValidateDigitalDecoderSettings(
             string executablePath, SidecarProfile profile, string arguments, int timeoutSeconds)

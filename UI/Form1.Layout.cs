@@ -14,6 +14,9 @@ namespace RandySDR
         private TabControl _scanControls = null!;
         private TableLayoutPanel _scanGrid = null!;
         private TableLayoutPanel _manualGrid = null!;
+        private TabControl _scanResults = null!;
+        private CheckBox _showScanResults = null!;
+        private int _scanResultsHeight;
         private RadioButton _scanModeButton = null!, _manualModeButton = null!;
         private FrequencyTapeControl _frequencyTape = null!;
         private CheckBox _autoStep = null!, _centerOnClick = null!;
@@ -95,13 +98,20 @@ namespace RandySDR
             _autoStep = new CheckBox { Name = "autoStep", Text = "Auto-Step", AutoSize = true, Checked = true };
             _centerOnClick = new CheckBox { Name = "centerOnClick", Text = "Center on click", AutoSize = true };
             _centerOnClick.CheckedChanged += (_, _) => picSpectrum.CenterOnClick = _centerOnClick.Checked;
+            _showScanResults = new CheckBox { Name = "showScanResults", Text = "Hits / Activity", AutoSize = true, Checked = true };
+            _showScanResults.CheckedChanged += (_, _) =>
+            {
+                if (!_layoutReady) return;
+                if (!_showScanResults.Checked) RememberScanResultsHeight();
+                UpdateScanResultsTrack();
+            };
             _workspaceStatusLabel = new Label
             {
                 Name = "lblWorkspaceStatus", AccessibleName = "Application status",
                 Text = "Device closed", AutoSize = true, Anchor = AnchorStyles.Left,
                 ForeColor = Color.FromArgb(150, 220, 255), Margin = new Padding(12, 0, 3, 0)
             };
-            toolbar.Controls.AddRange(new Control[] { modes, reset, settings, chkSpectrumEnabled, _autoStep, _centerOnClick, _workspaceStatusLabel });
+            toolbar.Controls.AddRange(new Control[] { modes, reset, settings, chkSpectrumEnabled, _showScanResults, _autoStep, _centerOnClick, _workspaceStatusLabel });
             return toolbar;
         }
 
@@ -260,12 +270,12 @@ namespace RandySDR
             _scanControls = new TabControl { Dock = DockStyle.Fill, Name = "scanControls" };
             _scanRadioPage = new TabPage("Radio") { BackColor = CardGroupBox.CardColor };
             _scanControls.TabPages.Add(_scanRadioPage);
-            AddCardsTab(_scanControls, "Control & Range", 600, (_cardControl, 230), (_cardRange, 450));
+            AddCardTab(_scanControls, "Scan Manager", _cardScanManager, 600, 500);
             AddCardsTab(_scanControls, "Detection & Behaviour", 600, (_cardDetect, 270), (_cardBehave, 220));
             AddCardTab(_scanControls, "Lockouts", _cardLock, 600, 250);
-            var results = new TabControl { Dock = DockStyle.Fill, Name = "scanResults" };
-            AddCardTab(results, "Hits / Log", _cardLog, 600, 260);
-            AddCardTab(results, "Activity", _cardGraph, 600, 320);
+            _scanResults = new TabControl { Dock = DockStyle.Fill, Name = "scanResults" };
+            AddCardTab(_scanResults, "Hits / Log", _cardLog, 600, 260);
+            AddCardTab(_scanResults, "Activity", _cardGraph, 600, 320);
             _scanGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2 };
             _scanGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
             _scanGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
@@ -273,15 +283,15 @@ namespace RandySDR
             _scanGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
             _scanGrid.ClientSizeChanged += (_, _) =>
             {
-                var row = _scanGrid.RowStyles[0];
-                if (row.SizeType != SizeType.Absolute) return;
+                var row = _scanGrid.RowStyles[1];
+                if (row.SizeType != SizeType.Absolute || row.Height == 0) return;
                 int maximum = Math.Max(1, _scanGrid.ClientSize.Height - 200 * DeviceDpi / 96);
                 if (row.Height > maximum) row.Height = maximum;
             };
             _scanGrid.Controls.Add(_scanControls, 0, 0);
             _scanGrid.SetRowSpan(_scanControls, 2);
-            _scanGrid.Controls.Add(results, 1, 0);
-            _scanGrid.Controls.Add(ScrollableCard(_cardRobot, 600, 480), 1, 1);
+            _scanGrid.Controls.Add(ScrollableCard(_cardRobot, 600, 480), 1, 0);
+            _scanGrid.Controls.Add(_scanResults, 1, 1);
             _scanRegion = new Panel { Dock = DockStyle.Fill, Name = "scanRegion" };
             _scanRegion.Controls.Add(_scanGrid);
 
@@ -405,6 +415,7 @@ namespace RandySDR
                 _scanRegion.Visible = mode == OperatingMode.Scan;
                 _manualRegion.Visible = mode == OperatingMode.Manual;
                 _autoStep.Visible = _centerOnClick.Visible = mode == OperatingMode.Manual;
+                _showScanResults.Visible = mode == OperatingMode.Scan;
                 if (mode == OperatingMode.Scan) _robotTimer.Start();
                 UpdateSpectrumTrack();
             }
@@ -448,22 +459,48 @@ namespace RandySDR
             try
             {
                 bool collapse = _operatingMode == OperatingMode.Scan && !chkSpectrumEnabled.Checked;
-                if (collapse && !_workspace.Panel2Collapsed)
-                {
-                    int resultsHeight = _scanGrid.GetRowHeights()[0];
-                    _scanGrid.RowStyles[0].SizeType = SizeType.Absolute;
-                    _scanGrid.RowStyles[0].Height = resultsHeight;
-                }
-                else if (!collapse)
-                {
-                    _scanGrid.RowStyles[0].SizeType = SizeType.Percent;
-                    _scanGrid.RowStyles[0].Height = 50;
-                }
+                if (collapse && !_workspace.Panel2Collapsed && _showScanResults.Checked)
+                    RememberScanResultsHeight();
                 _workspace.Panel2Collapsed = collapse;
+                UpdateScanResultsTrack();
                 if (!_workspace.Panel2Collapsed) ApplyModeDistance();
                 _workspace.PerformLayout();
             }
             finally { _changingMode = changing; }
+        }
+
+        private void RememberScanResultsHeight()
+        {
+            int height = _scanGrid.GetRowHeights()[1];
+            if (height > 0) _scanResultsHeight = height;
+        }
+
+        private void UpdateScanResultsTrack()
+        {
+            if (!_layoutReady) return;
+            _scanResults.Visible = _showScanResults.Checked;
+            _scanGrid.RowStyles[0].SizeType = SizeType.Percent;
+            if (!_showScanResults.Checked)
+            {
+                _scanGrid.RowStyles[0].Height = 100;
+                _scanGrid.RowStyles[1].SizeType = SizeType.Absolute;
+                _scanGrid.RowStyles[1].Height = 0;
+            }
+            else if (_operatingMode == OperatingMode.Scan && _workspace.Panel2Collapsed)
+            {
+                _scanGrid.RowStyles[0].Height = 100;
+                _scanGrid.RowStyles[1].SizeType = SizeType.Absolute;
+                int maximum = Math.Max(1, _scanGrid.ClientSize.Height - 200 * DeviceDpi / 96);
+                _scanGrid.RowStyles[1].Height = Math.Clamp(
+                    _scanResultsHeight > 0 ? _scanResultsHeight : _scanGrid.ClientSize.Height / 2, 1, maximum);
+            }
+            else
+            {
+                _scanGrid.RowStyles[0].Height = 50;
+                _scanGrid.RowStyles[1].SizeType = SizeType.Percent;
+                _scanGrid.RowStyles[1].Height = 50;
+            }
+            _scanGrid.PerformLayout();
         }
 
         private void SetModeDistance(int value)

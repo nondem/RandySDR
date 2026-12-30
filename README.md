@@ -7,7 +7,7 @@ An RTL-SDR receiver for SDR Blog V4 hardware with scanning, spectrum analysis, A
 
 ## Quick start
 - Clone and then run `.\RunApp.ps1` to build and launch.
-- Open the RTL‑SDR device, set an FM broadcast frequency and choose Wide FM. Press **Start**, then **Unmute** and raise the volume gradually (startup volume is 1%).
+- The app opens the first detected RTL‑SDR on startup. Set an FM broadcast frequency and choose Wide FM. Press **Start**, then **Unmute** and raise the volume gradually (startup volume is 1%).
 
 ## Key features
 **Scanning with squelch lock**  
@@ -21,21 +21,30 @@ The **CB extended 225 channels** preset scans five 45-channel banks from 26.065 
 
 The extended banks and Alpha frequencies are a receive scan plan, not an assertion that they are authorized U.S. CB channels. Frequencies outside the standard 40 may belong to other services, including amateur radio; transmitting requires compliance with applicable local regulations and licensing.
 
-"Stay until signal drops" holds the channel until the signal has been absent for the configured hold time; it does not impose a 15-second limit. Use fixed-time hold or Resume to leave a continuous carrier. Optional robot early-skip settings can also resume scanning early. Automatically skipped channels are revisited after 30 seconds; nearby points on fine grids are briefly skipped too. A stalled stream is reset and retuned up to three times before scanning stops with an error.
+"Stay until signal drops" holds the channel until the signal has been absent for the configured hold time; it does not impose a 15-second limit. Use fixed-time hold or Resume to leave a continuous carrier. Optional robot early-skip settings can also resume scanning early. Automatically skipped channels are revisited after 30 seconds; nearby points on fine grids are briefly skipped too. A stalled stream is reset and retuned up to three times; after that the app restarts the receiver and resumes the scan, retrying with increasing delays (up to five minutes) until you press Stop or start something else. The PC is kept from idle-sleeping while scanning.
 
 When **Log detections** is enabled, detections are appended and flushed to a per-session CSV in `%AppData%\RandySDR\scan-logs` (or the configured layout directory). The on-screen log is limited to the latest 500 rows; **Save CSV...** exports the complete current session, while **Clear view** only clears the rows on screen. Session CSVs remain on disk until you remove them.
 
 **Scan Robot with AI transcription and classification**  
 The Scan Robot records pre-squelch audio for each lock, including closed-squelch portions and short clips, and splits recordings at the configured maximum length. This can increase disk and AI use; normal retention and free-space limits still apply. The robot shows a separate status and heuristic audio class for each retained clip (Voice, Carrier, Tone, Noise, or Uncertain). When **Transcribe** is enabled, retained incoming clips are queued for Whisper speech-to-text using `Whisper.net` with CUDA acceleration. The database-backed backlog survives restarts; failed or unavailable audio is retried with increasing delays (two to fifteen minutes). **Re-run AI** retries a clip immediately. A `no-speech` result means Whisper detected no intelligible speech, not that speech was absent from the audio. When transcription is disabled, triage-only clips show their heuristic class (`non-voice`, `inconclusive`, etc.).
 
+For narrow FM clips, the **Clues** column shows what the raw audio reveals: **Noise only** (no signal in the hiss; skipped, and **Re-run AI** overrides it), **Brief signal**, a CTCSS tone such as `CTCSS 94.8 Hz`, or a symbol rate such as `Digital ~4800 baud`. The tone and symbol rate are hints, not decodes. Clips recorded before this feature get clues when re-run.
+
 The Scan Robot has separate **Recent clips** and **Lockouts** tabs. Select multiple clips with Ctrl or Shift, or check their **Mark** boxes, then use **Delete selected** or **Delete marked**. **Delete all clips** includes the entire log, including clips not shown, starred clips and queued clips. Deletion requires confirmation and removes each clip's WAV file; its database history and transcript remain for lockout decisions. Clips added while the confirmation is open or afterward are not included. **Delete junk** applies only to the 100 visible unstarred carrier/tone/noise clips without transcripts or pending/failed AI. A file that cannot be removed remains in the list for retry.
 
 When **Classify** is enabled (requires Ollama server running locally), transcripts are sent to a local LLM for semantic classification. The classifier outputs: category (law enforcement, aviation, marine, amateur radio, etc.), urgency level (0-3), a one-sentence summary, confidence score, and keywords. Classification results appear in clip details and the clip list.
 
-**ScreenerBot (optional robot scan mode)**  
-For wide, noisy ranges, enable **ScreenerBot (next lock)** on the Scan Robot card and start a robot scan with **Record signals** enabled. Normal scans and robot scans without ScreenerBot are unchanged. During each lock, the recorder screens pre-squelch audio on its worker thread using heuristic signal analysis; the separate **ScreenerBot settings** control sets the minimum screening time (four seconds by default). Mode and settings changes take effect at the next lock. Existing squelch, hold and early-skip settings still apply.
+**ScreenerBot (robot scan mode, on by default)**  
+For wide, noisy ranges, leave **ScreenerBot (next lock)** checked on the Scan Robot card and start a robot scan with **Record signals** enabled. Normal scans and robot scans with ScreenerBot unchecked are unchanged. During each lock, the recorder screens pre-squelch audio on its worker thread using heuristic signal analysis; the separate **ScreenerBot settings** control sets the minimum screening time (four seconds by default). Mode and settings changes take effect at the next lock. Existing squelch, hold and early-skip settings still apply.
 
 When consecutive 2-second windows show consistent static, carrier, or tone evidence, ScreenerBot discards the temporary recording and resumes scanning. Rejected audio is not added to the clip list, analyzed, transcribed or used for automatic lockouts. If deletion fails, the robot status shows the path and error; the file may need manual removal. Previously retained filtered clips are not changed and remain available for review or reprocessing.
+
+ScreenerBot also keeps one channel from hogging the receiver. These releases keep the recording for transcription or decoding:
+
+- **No speech for 30 seconds:** dead carriers, hum, buzzes, control channels and data are left. Each window with identifiable speech restarts the timer. Repeat offenders wait 30 seconds, then 1, 2, 4 and up to 8 minutes before they are tried again.
+- **Held for 3 minutes:** even with speech, the scanner takes a 30-second break. The break grows (up to 4 minutes) only if the carrier never drops, as with a continuous broadcast. Lock out a continuous broadcast if you don't want it at all; the Marine VHF preset already leaves out 162.400 MHz NOAA weather.
+
+Change these with `NoSpeechReleaseSeconds` and `MaxDwellSeconds` in `%AppData%\RandySDR\robot-config.json` while the app is closed; `0` disables either one. Digital voice sounds like noise, so a new digital channel is first captured for 30 seconds. Once the decoder pulls clear voice from it, its cooldown ends and the 30-second rule no longer applies to it until the app restarts; the 3-minute limit still does.
 
 Screening is heuristic: speech-like audio, digital signals, or transmissions that begin after noise can be missed. Speech-like or uncertain audio, dropped recorder blocks, or reaching the maximum clip length prevent screening out that lock. Audio before detection/retune or after the scanner resumes cannot be recovered, and normal retention settings still apply. Squelch-based early skip also checks at least six seconds of closed-squelch audio for possible speech. The watchdog cannot necessarily unblock a hung USB read. These heuristics have not been validated against every radio environment; disable automatic skips when missing a transmission is unacceptable.
 

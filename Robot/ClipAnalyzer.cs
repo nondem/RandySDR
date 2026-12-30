@@ -4,7 +4,7 @@ using NAudio.Wave;
 
 namespace RandySDR
 {
-    public enum ClipClass { Carrier, Tone, Noise, Voice, Uncertain }
+    public enum ClipClass { Carrier, Tone, Noise, Voice, Uncertain, Interference }
 
     public sealed record ClipMetrics(
         double DurationSec, double RmsDb, double SpeechSec, double SpeechRatio,

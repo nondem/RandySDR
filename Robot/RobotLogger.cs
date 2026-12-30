@@ -94,7 +94,7 @@ namespace RandySDR
                 {
                     try
                     {
-                        var timestamp = entry.Timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                        var timestamp = AppTime.LogStamp(entry.Timestamp);
                         var text = new StringBuilder()
                             .Append('[').Append(timestamp).Append("] [").Append(level).Append("] [")
                             .Append(source).Append("] ").Append(message).AppendLine();

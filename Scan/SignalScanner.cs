@@ -20,6 +20,8 @@ namespace RandySDR
         private const double MaxAutoDb = 40;
         private const double V4HfBoundaryHz = 28_800_000;
         private const int SkipRecheckMs = 30_000;
+        private const int SkipMemoryMs = 1_800_000;
+        private const double SameSignalHz = 12_500;
         private const int StreamTimeoutMs = 5_000;
         private const int MaxStreamRecoveries = 3;
         /// <summary>Sigma multiplier for automatic threshold calculation. Higher = more robust to noise spikes, lower = more sensitive.</summary>
@@ -49,6 +51,8 @@ namespace RandySDR
         private double[] _channelHz = Array.Empty<double>();
         private bool[] _armed = Array.Empty<bool>();
         private long[] _retryAfterMs = Array.Empty<long>();
+        private readonly List<(double Hz, long AtMs)> _recentSkips = new();
+        private readonly List<(double Hz, long AtMs)> _dwellBreaks = new();
         private long _lastBufferProgressMs;
         private int _lastProgressBuffers;
         private int _streamRecoveries;
@@ -213,20 +217,45 @@ namespace RandySDR
             // Neighbouring grid points on fine rasters see the same carrier; disarm them too.
             for (int i = 0; i < _channelHz.Length; i++)
                 if (CurrentRange?.UseCbChannels == true ? i == ch : Math.Abs(_channelHz[i] - hz) <= 12_500) _armed[i] = false;
+            _dwellBreaks.RemoveAll(b => Math.Abs(b.Hz - hz) < SameSignalHz);
             _lockedChannel = -1;
             SignalReleased?.Invoke(hz);
             BeginHop(); // re-measure the same hop: other channels in it may also be active
         }
 
-        /// <summary>Temporarily skip an automatically screened channel, then revisit it even if its carrier remains.</summary>
-        public void ResumeAfterAutomaticSkip()
+        /// <summary>
+        /// Temporarily skip an automatically screened channel, then revisit it even if its carrier remains.
+        /// Each repeat skip within thirty minutes doubles the wait, up to eight minutes.
+        /// </summary>
+        public void ResumeAfterAutomaticSkip() => CoolDownLockedChannel(_recentSkips, 4);
+
+        /// <summary>
+        /// Take a break from a channel that has been held too long. The wait doubles (up to four minutes)
+        /// only while the carrier keeps coming back without ever dropping, as a broadcast does.
+        /// </summary>
+        public void ResumeAfterMaxDwell() => CoolDownLockedChannel(_dwellBreaks, 3);
+
+        /// <summary>The channel carries real traffic: forget its skip history and end any skip cooldown.</summary>
+        public void ForgetSkips(double hz)
+        {
+            _recentSkips.RemoveAll(skip => Math.Abs(skip.Hz - hz) < SameSignalHz);
+            for (int i = 0; i < _channelHz.Length; i++)
+                if (Math.Abs(_channelHz[i] - hz) < SameSignalHz) _retryAfterMs[i] = 0;
+        }
+
+        private void CoolDownLockedChannel(List<(double Hz, long AtMs)> history, int maxDoublings)
         {
             if (_phase != Phase.Locked && _phase != Phase.SettlingLock) return;
             int ch = _lockedChannel;
             double hz = _channelHz[ch];
-            long retryAt = _now() + SkipRecheckMs;
+            long now = _now();
+            history.RemoveAll(skip => now - skip.AtMs > SkipMemoryMs);
+            int repeats = Math.Min(maxDoublings, history.Count(skip => Math.Abs(skip.Hz - hz) < SameSignalHz));
+            history.Add((hz, now));
+            long retryAt = now + (SkipRecheckMs << repeats);
+            // Stop short of 12.5 kHz so the adjacent voice channel stays available.
             for (int i = 0; i < _channelHz.Length; i++)
-                if (CurrentRange?.UseCbChannels == true ? i == ch : Math.Abs(_channelHz[i] - hz) < 6_250)
+                if (CurrentRange?.UseCbChannels == true ? i == ch : Math.Abs(_channelHz[i] - hz) < SameSignalHz)
                     _retryAfterMs[i] = retryAt;
             _lockedChannel = -1;
             SignalReleased?.Invoke(hz);
@@ -251,6 +280,9 @@ namespace RandySDR
                 if (range.PresetName == ScanSettings.LawEnforcementVhfPresetName
                     && range.StartMHz == 136 && range.StopMHz == 174 && range.StepKHz == 1.25 && !range.UseCbChannels)
                     rangeChannels = rangeChannels.Where(hz => hz < WeatherExclusionStartHz || hz > WeatherExclusionEndHz).ToArray();
+                // 162.400 is the continuous NOAA weather broadcast, not a marine channel.
+                if (range.PresetName == ScanSettings.MarineVhfPresetName)
+                    rangeChannels = rangeChannels.Where(hz => Math.Abs(hz - 162_400_000) > 1).ToArray();
                 int offset = channels.Count;
                 channels.AddRange(rangeChannels);
                 n = rangeChannels.Length;
@@ -346,7 +378,7 @@ namespace RandySDR
                 _lastBufferProgressMs = now;
                 if (_streamRecoveries++ >= MaxStreamRecoveries)
                 {
-                    StreamProblem?.Invoke("Receiver stopped delivering samples; scanning stopped. Check the SDR connection.", true);
+                    StreamProblem?.Invoke("Receiver stopped delivering samples; scan halted.", true);
                     if (_phase != Phase.Off) Stop();
                     return;
                 }
@@ -428,18 +460,34 @@ namespace RandySDR
 
                 if (db < threshold - HysteresisDb)
                     armed[ch] = true;
+            }
 
-                if (db >= threshold && armed[ch] && _now() >= _retryAfterMs[ch] && !IsLockedOut(channelHz[ch]) && db > bestDb)
+            // On grids finer than a voice channel, neighbours see the same signal; lock the channel at its centre,
+            // and never on the edge of a signal whose own channel is cooling down or locked out.
+            bool fineGrid = stepHz < widthHz;
+            foreach (int ch in hopChannels)
+            {
+                if (Strength[ch] < threshold || Strength[ch] <= bestDb) continue;
+                int target = ch;
+                if (fineGrid)
                 {
-                    best = ch;
-                    bestDb = db;
+                    double centre = hop.CenterHz + _meas.SignalCentre(channelHz[ch] - hop.CenterHz, 8_000, floor);
+                    foreach (int other in hopChannels)
+                        if (Math.Abs(channelHz[other] - centre) < Math.Abs(channelHz[target] - centre))
+                            target = other;
+                }
+                if (Strength[target] >= threshold && armed[target] && _now() >= _retryAfterMs[target]
+                    && !IsLockedOut(channelHz[target]))
+                {
+                    best = target;
+                    bestDb = Strength[ch];
                 }
             }
             Updated?.Invoke();
 
             if (best >= 0)
             {
-                Lock(best, bestDb);
+                Lock(best, Strength[best]);
                 return;
             }
 

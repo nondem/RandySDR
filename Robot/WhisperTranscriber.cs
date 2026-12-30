@@ -100,7 +100,7 @@ namespace RandySDR
                 : Task.FromResult(new WhisperTranscriptionResult("", 0, 0, null, null));
 
         public static bool ShouldTranscribe(SignalKind? signalKind) =>
-            signalKind is not (SignalKind.DigitalVoice or SignalKind.DataBurst or SignalKind.CarrierSpur);
+            signalKind is not (SignalKind.DigitalVoice or SignalKind.DataBurst or SignalKind.CarrierSpur or SignalKind.Noise);
 
         public async Task<WhisperTranscriptionResult> TranscribeWithDiagnosticsAsync(
             string wavPath, double? squelchTailStartSec, CancellationToken ct)

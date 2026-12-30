@@ -43,7 +43,15 @@ namespace RandySDR
             if (_deviceOpening || cmbDevices.SelectedIndex < 0 || cmbDevices.SelectedIndex >= _devices.Count)
                 return;
 
-            var device = _devices[cmbDevices.SelectedIndex];
+            CancelReceiverRecovery();
+            string? error = await OpenDeviceAsync(_devices[cmbDevices.SelectedIndex]);
+            if (error != null && !_closeAfterOpen)
+                MessageBox.Show($"Error opening device: {error}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+
+        /// <summary>Opens and configures the device. Returns the failure message, or null.</summary>
+        private async Task<string?> OpenDeviceAsync(DeviceInfo device)
+        {
             uint sampleRate = (uint)(numSampleRate.Value * 1_000_000);
             uint centerFrequencyHz = (uint)(numFrequency.Value * 1_000_000);
             uint tunerBandwidthHz = (uint)numTunerBandwidth.Value * 1000;
@@ -82,7 +90,7 @@ namespace RandySDR
                     return availableGains;
                 });
 
-                if (_closeAfterOpen) return;
+                if (_closeAfterOpen) return null;
 
                 // Initialize spectrum analyzer
                 _spectrum = chkSpectrumEnabled.Checked ? new SpectrumAnalyzer(4096) : null;
@@ -130,15 +138,19 @@ namespace RandySDR
             {
                 lblStatus.Text = "Device opening failed";
                 lblStatus.ForeColor = Color.Red;
-                MessageBox.Show($"Error opening device: {openingError.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+            return openingError?.Message;
         }
 
         private void btnClose_Click(object sender, EventArgs e)
         {
             StopScan();
+            CloseReceiver();
+        }
+
+        private void CloseReceiver()
+        {
             timerSignalLevel.Stop();
-            
             _robot?.AttachPipeline(null);
             _pipeline?.Dispose();
             _pipeline = null;
@@ -158,6 +170,14 @@ namespace RandySDR
 
         private void btnStart_Click(object sender, EventArgs e)
         {
+            CancelReceiverRecovery();
+            string? error = TryStartReceiver();
+            if (error != null)
+                MessageBox.Show(error, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+
+        private string? TryStartReceiver()
+        {
             try
             {
                 uint sampleRate = (uint)(numSampleRate.Value * 1_000_000);
@@ -166,18 +186,10 @@ namespace RandySDR
                 // CRITICAL FIX #1 & #2: Configure tuner with manual gain and RTL AGC
                 // Apply UI gain slider (manual) and RTL AGC checkbox rather than hardcoded values
                 if (!_sdr.ConfigureTunerForManualGain(sampleRate, centerFrequencyHz, trackTunerGain.Value, chkRtlAGC.Checked, chkTunerAGC.Checked))
-                {
-                    MessageBox.Show("Failed to configure tuner for manual gain mode!", "Error", 
-                        MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return;
-                }
+                    return "Failed to configure tuner for manual gain mode!";
 
                 if (_pipeline == null || !_pipeline.Start(_sdr.GetDeviceHandle(), sampleRate))
-                {
-                    MessageBox.Show("Failed to start USB read thread!", "Error", 
-                        MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return;
-                }
+                    return "Failed to start USB read thread!";
 
                 timerSignalLevel.Start();
 
@@ -200,8 +212,9 @@ namespace RandySDR
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Error starting: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return $"Error starting: {ex.Message}";
             }
+            return null;
         }
 
         private void btnStop_Click(object sender, EventArgs e)

@@ -126,7 +126,7 @@ internal static class Program
             robot.Store.SetDecodeMetadata(clipId, null, null);
             Check(clipList.MultiSelect && clipList.CheckBoxes, "Clip list must support multiple selection and delete marks.");
             Check(clipList.Columns.Cast<ColumnHeader>().Select(c => c.Text).SequenceEqual(
-                new[] { "Mark", "Time", "MHz", "Class", "Sec", "Status", "Category", "Urgency", "Band / Use", "Transcript", "Signal kind" })
+                new[] { "Mark", "Time", "MHz", "Class", "Sec", "Status", "Category", "Urgency", "Band / Use", "Transcript", "Signal kind", "Digital decode", "Clues" })
                 && row.SubItems.Count == clipList.Columns.Count,
                 "Each clip value must have its matching visible column.");
             Check(clipList.Columns[5].Text == "Status" && row.SubItems[3].Text == "CARRIER"
@@ -727,7 +727,7 @@ internal static class Program
         scanner.ResumeAfterAutomaticSkip();
         var retryAt = Field<long[]>(scanner, "_retryAfterMs");
         var armed = Field<bool[]>(scanner, "_armed");
-        Check(retryAt[0] == 30_000 && retryAt[4] == 30_000 && retryAt[5] == 0 && armed.All(x => x),
+        Check(retryAt[0] == 30_000 && retryAt[9] == 30_000 && retryAt[10] == 0 && armed.All(x => x),
             "Automatic skip temporarily cools the same carrier without disarming other channels.");
 
         byte[] signal = new byte[8192];
@@ -746,6 +746,9 @@ internal static class Program
         SetField(pipeline, "_lastIqData", signal);
         Call(scanner, "MeasureHop", pipeline);
         Check(scanner.State == ScanState.Locked, "A continuous carrier is reconsidered when cooldown expires.");
+        scanner.ResumeAfterAutomaticSkip();
+        Check(Field<long[]>(scanner, "_retryAfterMs").Max() == 90_000,
+            "A carrier skipped again waits twice as long.");
         scanner.Stop();
 
         now = 0;

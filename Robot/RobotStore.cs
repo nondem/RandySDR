@@ -12,7 +12,7 @@ namespace RandySDR
         DateTime? ClassifiedAt, long? LockoutId, string EndReason = "", string BandContext = "",
         SignalKind? SignalKind = null, string? DecodeSummary = null,
         double? SquelchTailStartSec = null, string? RejectedTranscript = null,
-        SignalKind? ClassifierSignalKind = null, double? SignalClassifierConfidence = null);
+        SignalKind? ClassifierSignalKind = null, double? SignalClassifierConfidence = null, string? Clues = null);
 
     public sealed record AutoLockoutRow(long Id, long Key, double Hz, string Reason, DateTime CreatedUtc, DateTime ExpiresUtc, string Status);
 
@@ -83,7 +83,7 @@ WHERE Status='analyzed' AND Class='UNCERTAIN' AND Transcript='' AND Category='';
                 ("AiManualOverride", "INTEGER NOT NULL DEFAULT 0"),
                 ("SignalKind", "TEXT"), ("DecodeSummary", "TEXT"),
                 ("SquelchTailStartSec", "REAL"), ("RejectedTranscript", "TEXT"),
-                ("ClassifierSignalKind", "TEXT"), ("SignalClassifierConfidence", "REAL")
+                ("ClassifierSignalKind", "TEXT"), ("SignalClassifierConfidence", "REAL"), ("Clues", "TEXT")
             })
             {
                 if (columns.Contains(name)) continue;
@@ -221,6 +221,8 @@ WHERE Id=$i AND Deleted=0 AND Wrong=0 AND Starred=0 AND Transcript=''";
         public void SetSignalClassification(long id, SignalClassificationResult classification) =>
             Exec("UPDATE Clips SET ClassifierSignalKind=$k, SignalClassifierConfidence=$c WHERE Id=$i AND Deleted=0",
                 ("$k", classification.Kind.ToString()), ("$c", classification.Confidence), ("$i", id));
+        public void SetClues(long id, string clues) =>
+            Exec("UPDATE Clips SET Clues=$c WHERE Id=$i AND Deleted=0", ("$c", clues), ("$i", id));
         public void SetDecodeMetadata(long id, SignalKind? kind, string? summary, string? status = null)
         {
             if (status is null)
@@ -237,7 +239,7 @@ WHERE Id=$i AND Deleted=0 AND Wrong=0 AND Starred=0 AND Transcript=''";
             Query($"SELECT {ClipCols},AiAttempts,AiManualOverride FROM Clips WHERE Deleted=0 AND "
                 + "(Status IN ('ai-queued','ai-queue-full') OR (Status IN ('ai-failed','audio-unavailable') "
                 + "AND (AiRetryUtc IS NULL OR AiRetryUtc<=$t))) ORDER BY Id LIMIT 1",
-                r => (MapClip(r), r.GetInt32(33), r.GetInt32(34) != 0), ("$t", Iso(nowUtc)))
+                r => (MapClip(r), r.GetInt32(34), r.GetInt32(35) != 0), ("$t", Iso(nowUtc)))
                 .Select(x => ((ClipRow Clip, int Attempts, bool ManualOverride)?)x).FirstOrDefault();
 
         public int PendingAiCount() =>
@@ -255,7 +257,7 @@ WHERE Id=$i AND Deleted=0 AND Wrong=0 AND Starred=0 AND Transcript=''";
         public void SetWrong(long id, bool wrong) => Exec("UPDATE Clips SET Wrong=$v WHERE Id=$i", ("$v", wrong ? 1 : 0), ("$i", id));
         public void MarkDeleted(long id) => Exec("UPDATE Clips SET Deleted=1 WHERE Id=$i", ("$i", id));
 
-        private const string ClipCols = "Id,Path,StartUtc,Hz,Mode,LockId,Key,DurationSec,Class,SpeechSec,Transcript,Category,Urgency,Summary,Confidence,Starred,Wrong,Deleted,Status,RmsDb,SpeechRatio,ToneRatio,MeanFlatness,ClassifiedAt,LockoutId,EndReason,BandContext,SignalKind,DecodeSummary,SquelchTailStartSec,RejectedTranscript,ClassifierSignalKind,SignalClassifierConfidence";
+        private const string ClipCols = "Id,Path,StartUtc,Hz,Mode,LockId,Key,DurationSec,Class,SpeechSec,Transcript,Category,Urgency,Summary,Confidence,Starred,Wrong,Deleted,Status,RmsDb,SpeechRatio,ToneRatio,MeanFlatness,ClassifiedAt,LockoutId,EndReason,BandContext,SignalKind,DecodeSummary,SquelchTailStartSec,RejectedTranscript,ClassifierSignalKind,SignalClassifierConfidence,Clues";
 
         private static ClipRow MapClip(SqliteDataReader r) => new(
             r.GetInt64(0), r.GetString(1), DateTime.Parse(r.GetString(2), null, System.Globalization.DateTimeStyles.RoundtripKind),
@@ -273,7 +275,8 @@ WHERE Id=$i AND Deleted=0 AND Wrong=0 AND Starred=0 AND Transcript=''";
             r.IsDBNull(28) ? null : r.GetString(28),
             r.IsDBNull(29) ? null : r.GetDouble(29), r.IsDBNull(30) ? null : r.GetString(30),
             r.IsDBNull(31) ? null : Enum.Parse<SignalKind>(r.GetString(31)),
-            r.IsDBNull(32) ? null : r.GetDouble(32));
+            r.IsDBNull(32) ? null : r.GetDouble(32),
+            r.IsDBNull(33) ? null : r.GetString(33));
 
         public List<ClipRow> RecentClips(int n) =>
             Query($"SELECT {ClipCols} FROM Clips WHERE Deleted=0 ORDER BY Id DESC LIMIT $n", MapClip, ("$n", n));

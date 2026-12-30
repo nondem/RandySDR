@@ -208,13 +208,13 @@ namespace RandySDR
             _decoderArguments.Height = 54;
             _decoderArguments.ScrollBars = ScrollBars.Vertical;
             Row(g, "Default arguments", _decoderArguments,
-                "Only the default executable uses these arguments. {clipPath} is the input WAV; DSD-FME also supports {sampleRate} (48000 or 96000).");
+                "Only the default executable uses these arguments. {clipPath} is the input WAV; DSD-FME also supports {sampleRate} (48000 or 96000) and {voicePath} (decoded voice to transcribe; needs -o -, not -o null).");
             Row(g, "Timeout (seconds)", _decoderTimeout, "Runs on the AI worker; scanner and SDR audio reads remain independent.");
             Row(g, "Minimum confidence", _decoderMinConfidence,
                 "Automatic digital decoding requires this classifier confidence. Unknown confidence is allowed; Re-run AI overrides the threshold.");
             Row(g, "Decoder status", _decoderStatus);
             Row(g, "Active commands", _decoderRoutePreview,
-                "Each argument is shown separately. Placeholders are resolved per clip; Multimon-NG receives a temporary WAV. The Inspector log shows actual arguments.");
+                "Each argument is shown separately. Placeholders are resolved per clip; Multimon-NG receives temporary raw PCM. The Inspector log shows actual arguments.");
             _decoderExecutable.TextChanged += (_, _) => UpdateDecoderStatus();
             _dsdFmeExecutable.TextChanged += (_, _) => UpdateDecoderStatus();
             _multimonExecutable.TextChanged += (_, _) => UpdateDecoderStatus();
@@ -511,12 +511,12 @@ namespace RandySDR
                 if (source == "Startup Errors")
                 {
                     content = GetStartupErrorContent();
-                    fileName = $"startup-errors-{DateTime.UtcNow:yyyyMMdd-HHmmss}.txt";
+                    fileName = $"startup-errors-{AppTime.Now:yyyyMMdd-HHmmss}.txt";
                 }
                 else if (source == "All Logs")
                 {
                     content = FormatAllLogs(levelFilter);
-                    fileName = $"all-logs-{DateTime.UtcNow:yyyyMMdd-HHmmss}.txt";
+                    fileName = $"all-logs-{AppTime.Now:yyyyMMdd-HHmmss}.txt";
                 }
                 else
                 {
@@ -526,7 +526,7 @@ namespace RandySDR
                         : entries.Where(e => e.Level == levelFilter).ToList();
                     
                     content = FormatLogEntries(filtered);
-                    fileName = $"robot-logs-{DateTime.UtcNow:yyyyMMdd-HHmmss}.txt";
+                    fileName = $"robot-logs-{AppTime.Now:yyyyMMdd-HHmmss}.txt";
                 }
                 
                 using var dlg = new SaveFileDialog
@@ -616,7 +616,7 @@ namespace RandySDR
             
             foreach (var entry in filteredRobot)
             {
-                var timestamp = entry.Timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                var timestamp = AppTime.LogStamp(entry.Timestamp);
                 sb.AppendLine($"[{timestamp}] [{entry.Level,-5}] [{entry.Source,-18}] {entry.Message}");
                 if (entry.Details != null)
                 {
@@ -661,7 +661,7 @@ namespace RandySDR
             
             foreach (var entry in filteredRobot)
             {
-                var timestamp = entry.Timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                var timestamp = AppTime.LogStamp(entry.Timestamp);
                 sb.AppendLine($"[{timestamp}] [{entry.Level,-5}] [{entry.Source,-18}] {entry.Message}");
                 if (entry.Details != null)
                 {
@@ -692,7 +692,7 @@ namespace RandySDR
             
             foreach (var entry in entries)
             {
-                var timestamp = entry.Timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                var timestamp = AppTime.LogStamp(entry.Timestamp);
                 sb.AppendLine($"[{timestamp}] [{entry.Level,-5}] [{entry.Source,-18}] {entry.Message}");
                 if (entry.Details != null)
                 {

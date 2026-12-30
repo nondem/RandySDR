@@ -81,7 +81,8 @@
             _histI = new float[taps];
             _histQ = new float[taps];
 
-            _dcBlocker = new DcBlocker(0.001f);
+            // ~10 Hz corner at any sample rate: removes the RTL DC spike without notching FSK near the carrier.
+            _dcBlocker = new DcBlocker((float)(2 * Math.PI * 10 / sampleRate));
             _ifLowPass = new ComplexLowPassFilter(sampleRate, 180000); // 180 kHz baseband filter for WBFM
             _audioFilter = new LowPassFilter(audioSampleRate, 15000);
             _narrowAudioFilter = new LowPassFilter(audioSampleRate, 4000);
